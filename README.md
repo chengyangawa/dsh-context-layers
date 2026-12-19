@@ -1,0 +1,146 @@
+# dsh-context-layers
+
+`dsh-context-layers` 把 DeepSeek Harness 原有的整段压缩摘要替换成分层检查点：
+
+- **summary**：被移除的历史中发生了什么
+- **notes**：需要长期保留的事实、决定、路径、错误、未决问题
+- **task**：当前目标、进度、下一步、完成标准与边界
+- **recent**：最近 `retainTurns` 个真实用户轮次原样保留在对话中
+
+检查点是通过 DSH 压缩接口生成的普通用户消息。会话日志仍然保留所有原始事件。
+
+安装插件包后，分层压缩会自动应用到四个内置预设（`standard`、`ptc`、`minimal`、`cordis`），不需要另选预设。适用于 DSH `0.2.2-rc.5`。
+
+## 分层布局
+
+```text
+[system prompt / persona / rules / tools]
+[older history]  ->  <context-checkpoint>
+                        <context-summary>...</context-summary>
+                        <context-notes>...</context-notes>
+                        <context-task>...</context-task>
+                      </context-checkpoint>
+[最后 N 个完整用户轮次]
+[当前轮次的任务卡（安装配套插件时）]
+[当前用户轮次]
+```
+
+`retainTurns` 只统计真实用户轮次（`source.kind === "user"`）。注入的记忆、时间上下文、上一份检查点和任务卡不占用保留额度。
+
+## 功能
+
+- 上下文压力达到阈值时，压缩旧历史并保留最近用户轮次原文。
+- 需要保留的最近轮次本身过大时，改用有 token 上限的近期尾部。
+- 模型返回 context-overflow 时，用同样格式压缩并让 Agent 循环重试。
+- 手动 `/compact` 使用同样的分层格式。
+- 上一份分层检查点，或切换到本插件之前由内置压缩生成的 `<compacted-summary>` 旧检查点，都会重新传给摘要模型，并合并成新的分层检查点。
+- 任务卡消息（`source.kind === "task-card"`）不参与摘要，当前轮的任务卡不会变成长期历史。
+- 摘要格式错误或缺失时会拒绝提交，原上下文保持不变。
+
+## 配置
+
+```yaml
+- id: compaction
+  name: cordis:group
+  group: true
+  isolate:
+    compaction: true
+    toolResultPruner: true
+  config:
+    - id: context-layers
+      name: dsh-context-layers
+      config:
+        auto: true
+        thresholdRatio: 0.8
+        retainTurns: 2
+        fallbackRetainTokens: 8192
+        maxTokens: 65536
+        defaultContextWindow: 1048576
+        maxCompactionRetries: 1
+        maxOverflowRetries: 1
+        # summarizationProvider: deepseek-account
+        # summarizationModel: deepseek-flash
+    - id: command-compact
+      name: '@deepseek-ai/dsh-command-compact'
+    - id: tool-result-pruner
+      name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+      config:
+        thresholdChars: 8192
+        headChars: 4096
+        tailChars: 1024
+```
+
+自动预设覆盖不会给这一行添加 `config` 块，因此使用下表默认值。要修改某个预设的默认值，可以再次覆盖该预设并补上 `config` 块，或者在自定义预设中使用这个分组。
+
+| 字段 | 默认值 | 含义 |
+|---|---:|---|
+| `auto` | `true` | 注册压力压缩和上下文溢出处理 |
+| `thresholdRatio` | `0.8` | 达到模型上下文窗口的该比例时开始压缩 |
+| `retainTurns` | `2` | 原样保留最近 N 个真实用户轮次 |
+| `fallbackRetainTokens` | `8192` | 近期尾部回退的 token 预算；同时不超过实测上下文的 25% |
+| `maxTokens` | `65536` | 摘要模型回复的最大 token 数；与内置压缩的默认预算一致，避免摘要和推理被截断 |
+| `defaultContextWindow` | `1048576` | 适配器没有声明上下文窗口时使用的值 |
+| `maxCompactionRetries` | `1` | 按轮次保留压缩后，额外进行近期尾部压缩的次数 |
+| `maxOverflowRetries` | `1` | 模型确认上下文溢出后的重试次数 |
+
+`summarizationProvider` 和 `summarizationModel` 必须同时设置。它们默认使用当前会话实际路由的模型，然后使用 Agent 配置的模型。
+
+## 安装到 DSH
+
+这个包是一个 **Host 插件包**，并且必须是当前上下文中唯一的压缩引擎。它不能和 `@deepseek-ai/dsh-compaction-basic` 同时运行在同一个上下文。
+
+安装后，它会替换所有内置预设中的原压缩后端：
+
+- `standard`
+- `ptc`
+- `minimal`
+- `cordis`
+
+### 自动生效方式
+
+DSH Desktop 和 Web 把压缩放在每个 Agent 预设隔离的 `compaction` 分组里，不存在一个能服务预设隔离服务的根级开关。因此这个插件包会覆盖四个内置的 `@deepseek-ai/dsh-agent-preset` 声明，把每个预设分组中的 `@deepseek-ai/dsh-compaction-basic` 替换为 `dsh-context-layers`。不会新增单独的预设，也不需要手动编辑预设。
+
+根级的 `context-layers` 行仍然以 `disabled` 插入。它只适用于没有预设的 profile：在这种情况下启用 `context-layers`，同时禁用根级的 `@deepseek-ai/dsh-compaction-basic`，绝不能同时运行两个引擎。
+
+### 生效范围和限制
+
+- 只对使用这四个内置预设的新会话生效。已有会话保持启动时的预设版本。安装后请打开新会话；如果宿主提示需要新的模块版本，请重启 DSH。
+- 用户创建或覆盖的自定义预设不会被自动发现或修改。要启用，需要在它们的 `compaction` 分组中用 `dsh-context-layers` 替换 `compaction-basic`。
+- profile 自己的 `cordis.patch.yml` 中的预设覆盖（例如 Web 预设编辑器保存的）会在插件包之后应用，优先级更高。如果你保留这样的覆盖，请把 `dsh-context-layers` 合并进去。
+- 预设覆盖会替换完整的 `config.plugins` 列表。因为 DSH 不会合并子行，生成的覆盖文件会重述内置预设的完整列表。这些覆盖绑定于 DSH `0.2.2-rc.5` 的内置预设。
+- 卸载插件包后，下次加载会恢复内置预设。
+
+### DSH 升级后更新
+
+在 DSH 升级后，用新安装的 DSH 运行时重新生成覆盖文件：
+
+```sh
+ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/generate-preset-overrides.mjs
+```
+
+检查生成的 `cordis.patch.yml`，然后重新安装插件包。如果内置预设新增或删除了插件行，重新生成的覆盖文件会同步变化。
+
+## 检查点约定
+
+其他插件可以读取最近一次检查点的 `<context-task>` 部分。配套的任务卡插件会读取这一节并生成当前轮次的任务卡。标签格式由 `<context-checkpoint>` 上的 `version` 属性标识。
+
+原始 DSH 会话事件仍然是事实来源；这个插件不新增会话事件类型。
+
+## 已知限制
+
+- 用户轮次判定故意只根据 `source.kind === "user"`。如果某个通道或外部适配器使用了自定义的 `source.kind`，除非它也使用标准来源，否则不会被算作真实用户轮次。
+- 如果单个轮次本身就超过上下文窗口，保留整个轮次无法让它装下。token 尾部回退会处理这种情况，但可能会在工具调用安全的边界处切分该轮。
+- 不支持在模型切换时触发压力压缩。
+- 不做跨会话记忆。长期事实请通过 DSH 指令、技能或单独的记忆插件保存。
+- 摘要请求是一次额外的模型调用。如果模型无法生成合法的分层检查点，压缩会失败，不会提交格式错误的检查点。
+
+## 开发
+
+```sh
+pnpm install
+pnpm test
+```
+
+测试覆盖分层解析、按用户轮次和按 token 的选择、手动压缩、自动压力压缩、上一份检查点合并、模型确认的上下文溢出恢复，以及针对四个内置预设生成的覆盖文件。
+
+`src/region.js` 中的持久化事务遵循 `@deepseek-ai/dsh-compaction-basic` 的 DSH 压缩约定（MIT）。

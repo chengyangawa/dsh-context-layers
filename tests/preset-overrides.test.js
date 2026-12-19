@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import test from 'node:test'
+
+const patch = fs.readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+
+test('the bundle patch replaces compaction inside every shipped preset', () => {
+  const sections = patch.split(/\n(?=- id: preset-)/).slice(1)
+  assert.equal(sections.length, 4)
+  for (const [index, id] of ['standard', 'ptc', 'minimal', 'cordis'].entries()) {
+    const section = sections[index]
+    assert.match(section, new RegExp(`^- id: preset-${id}$`, 'm'))
+    assert.match(section, /^\s*id: .+$/m)
+    assert.match(section, /^\s*- id: compaction$/m)
+    assert.match(section, /^\s*- id: context-layers$/m)
+    assert.match(section, /^\s*name: dsh-context-layers$/m)
+    assert.doesNotMatch(section, /compaction-basic/)
+  }
+})
+
+test('the plugin root row stays disabled and no stock compaction row remains', () => {
+  assert.match(patch, /- insert:\n\s+- id: context-layers\n\s+name: dsh-context-layers\n\s+disabled: true/)
+  assert.doesNotMatch(patch, /@deepseek-ai\/dsh-compaction-basic/)
+})
