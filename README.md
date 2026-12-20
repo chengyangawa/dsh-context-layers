@@ -30,6 +30,7 @@
 ## 功能
 
 - 上下文压力达到阈值时，压缩旧历史并保留最近用户轮次原文。
+- 每个真实用户轮次结束、Agent 空闲后，在后台把最近 `retainTurns` 轮之前的新增历史压成检查点；默认开启，按空闲等待和最小间隔限频。
 - 需要保留的最近轮次本身过大时，改用有 token 上限的近期尾部。
 - 模型返回 context-overflow 时，用同样格式压缩并让 Agent 循环重试。
 - 手动 `/compact` 使用同样的分层格式。
@@ -58,6 +59,10 @@
         defaultContextWindow: 1048576
         maxCompactionRetries: 1
         maxOverflowRetries: 1
+        background: true
+        backgroundIdleDelayMs: 30000
+        backgroundMinIntervalMs: 300000
+        backgroundIncludeSubagents: false
         # summarizationProvider: deepseek-account
         # summarizationModel: deepseek-flash
     - id: command-compact
@@ -82,8 +87,14 @@
 | `defaultContextWindow` | `1048576` | 适配器没有声明上下文窗口时使用的值 |
 | `maxCompactionRetries` | `1` | 按轮次保留压缩后，额外进行近期尾部压缩的次数 |
 | `maxOverflowRetries` | `1` | 模型确认上下文溢出后的重试次数 |
+| `background` | `true` | 注册空闲后台整理；设置为 `false` 可关闭 |
+| `backgroundIdleDelayMs` | `30000` | 轮次结束进入空闲后，等待多久再开始后台整理 |
+| `backgroundMinIntervalMs` | `300000` | 同一个 Agent 两次后台整理之间的最小间隔 |
+| `backgroundIncludeSubagents` | `false` | 是否也为 `origin: "subagent"` 的会话运行后台整理 |
 
 `summarizationProvider` 和 `summarizationModel` 必须同时设置。它们默认使用当前会话实际路由的模型，然后使用 Agent 配置的模型。
+
+后台整理只在 Agent 真正空闲、且最近一份检查点之后出现了新的真实用户消息时运行。它只按 `retainTurns` 选择检查点之前的旧历史，不会为了凑够 token 而吃掉最近保留的轮次。新的用户轮次会取消尚未触发的空闲定时器；如果摘要请求已经开始，新输入会等待这次后台 maintenance 结束。待压缩范围少于 256 个 token 时会直接跳过，避免为了极短片段调用摘要模型却生成更大的检查点；这时 `/compact` 会返回 `No compactable history yet.`。
 
 ## 安装到 DSH
 
@@ -132,7 +143,8 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/generate-preset-overrides.
 - 如果单个轮次本身就超过上下文窗口，保留整个轮次无法让它装下。token 尾部回退会处理这种情况，但可能会在工具调用安全的边界处切分该轮。
 - 不支持在模型切换时触发压力压缩。
 - 不做跨会话记忆。长期事实请通过 DSH 指令、技能或单独的记忆插件保存。
-- 摘要请求是一次额外的模型调用。如果模型无法生成合法的分层检查点，压缩会失败，不会提交格式错误的检查点。
+- 摘要请求是一次额外的模型调用。后台整理会按轮次空闲后主动发起摘要，默认最多每 5 分钟一次；接受不了额外调用时请设置 `background: false` 或调大 `backgroundMinIntervalMs`。
+- 如果模型无法生成合法的分层检查点，压缩会失败，不会提交格式错误的检查点。
 
 ## 开发
 
@@ -141,6 +153,6 @@ pnpm install
 pnpm test
 ```
 
-测试覆盖分层解析、按用户轮次和按 token 的选择、手动压缩、自动压力压缩、上一份检查点合并、模型确认的上下文溢出恢复，以及针对四个内置预设生成的覆盖文件。
+测试覆盖分层解析、按用户轮次和按 token 的选择、手动压缩、过短范围的跳过、自动压力压缩、空闲后台整理及其限频、上一份检查点合并、模型确认的上下文溢出恢复，以及针对四个内置预设生成的覆盖文件。
 
 `src/region.js` 中的持久化事务遵循 `@deepseek-ai/dsh-compaction-basic` 的 DSH 压缩约定（MIT）。

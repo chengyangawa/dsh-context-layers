@@ -1,6 +1,7 @@
 import {
   CompactionEngine,
   ManualCompactionError,
+  isCompactCheckpointSource,
   toolPairingBalancedAfter,
   toolPairingBalancedBefore,
 } from '@deepseek-ai/dsh-compaction'
@@ -11,8 +12,13 @@ import {
   assertNoActiveCompaction,
   compactSurfaceRegion,
 } from './region.js'
-import { selectSurfaceRange, selectTokenSurfaceRange } from './selection.js'
+import { isRealUserEvent, selectSurfaceRange, selectTokenSurfaceRange } from './selection.js'
 import { summarizeLayered } from './summary.js'
+
+// The layered checkpoint framing and three sections already cost roughly a
+// hundred tokens. Below this, a summary cannot reliably be smaller than the
+// span, so manual and background compaction treat it as nothing to compact.
+const MIN_COMPACT_TOKENS = 256
 
 const DEFAULTS = Object.freeze({
   thresholdRatio: 0.8,
@@ -22,6 +28,10 @@ const DEFAULTS = Object.freeze({
   fallbackRetainTokens: 8_192,
   maxCompactionRetries: 1,
   maxOverflowRetries: 1,
+  background: true,
+  backgroundIdleDelayMs: 30_000,
+  backgroundMinIntervalMs: 300_000,
+  backgroundIncludeSubagents: false,
 })
 
 export function resolveConfig(config = {}) {
@@ -36,6 +46,10 @@ export function resolveConfig(config = {}) {
     summarizationProvider: config.summarizationProvider ?? '',
     summarizationModel: config.summarizationModel ?? '',
     auto: config.auto ?? true,
+    background: config.background ?? DEFAULTS.background,
+    backgroundIdleDelayMs: config.backgroundIdleDelayMs ?? DEFAULTS.backgroundIdleDelayMs,
+    backgroundMinIntervalMs: config.backgroundMinIntervalMs ?? DEFAULTS.backgroundMinIntervalMs,
+    backgroundIncludeSubagents: config.backgroundIncludeSubagents ?? DEFAULTS.backgroundIncludeSubagents,
   }
   if (!Number.isFinite(resolved.thresholdRatio) || resolved.thresholdRatio <= 0 || resolved.thresholdRatio > 1) {
     throw new Error('dsh-context-layers: thresholdRatio must be greater than 0 and at most 1')
@@ -58,6 +72,18 @@ export function resolveConfig(config = {}) {
   if (!Number.isInteger(resolved.maxOverflowRetries) || resolved.maxOverflowRetries < 0) {
     throw new Error('dsh-context-layers: maxOverflowRetries must be a non-negative integer')
   }
+  if (typeof resolved.background !== 'boolean') {
+    throw new Error('dsh-context-layers: background must be a boolean')
+  }
+  if (!Number.isInteger(resolved.backgroundIdleDelayMs) || resolved.backgroundIdleDelayMs < 0) {
+    throw new Error('dsh-context-layers: backgroundIdleDelayMs must be a non-negative integer')
+  }
+  if (!Number.isInteger(resolved.backgroundMinIntervalMs) || resolved.backgroundMinIntervalMs < 0) {
+    throw new Error('dsh-context-layers: backgroundMinIntervalMs must be a non-negative integer')
+  }
+  if (typeof resolved.backgroundIncludeSubagents !== 'boolean') {
+    throw new Error('dsh-context-layers: backgroundIncludeSubagents must be a boolean')
+  }
   if ((resolved.summarizationProvider === '') !== (resolved.summarizationModel === '')) {
     throw new Error('dsh-context-layers: set both summarizationProvider and summarizationModel, or neither')
   }
@@ -79,6 +105,40 @@ function targetFor(agent) {
   return undefined
 }
 
+function isSubagentSession(session) {
+  return session?.header?.origin === 'subagent'
+}
+
+/**
+ * Background compaction should only fold history that has not already been
+ * folded. A compaction checkpoint gets a newer seq than the retained tail, so
+ * a real user message newer than the newest checkpoint means new work exists.
+ */
+function hasNewRealUserSinceCheckpoint(session) {
+  let lastCheckpoint = -1
+  let lastUser = -1
+  for (const seq of session.surface.nodes) {
+    const event = session.eventAt(seq)
+    if (event?.type !== 'user/message') continue
+    if (isRealUserEvent(event)) lastUser = seq
+    else if (isCompactCheckpointSource(event.data?.source)) {
+      lastCheckpoint = seq
+    }
+  }
+  return lastUser > lastCheckpoint
+}
+
+function selectedTokenCount(session, measurement, range) {
+  const startIdx = session.surface.nodes.indexOf(range.start)
+  const endIdx = session.surface.nodes.indexOf(range.end)
+  if (startIdx === -1 || endIdx < startIdx) return 0
+  let total = 0
+  for (let index = startIdx; index <= endIdx; index += 1) {
+    total += measurement.nodes[index]?.tokens ?? 0
+  }
+  return total
+}
+
 export default class ContextLayersCompaction extends CompactionEngine {
   static inject = ['llm', 'tokenMeter', 'sessions']
 
@@ -93,6 +153,10 @@ export default class ContextLayersCompaction extends CompactionEngine {
     summarizationProvider: z.string(),
     summarizationModel: z.string(),
     auto: z.boolean(),
+    background: z.boolean(),
+    backgroundIdleDelayMs: z.natural(),
+    backgroundMinIntervalMs: z.natural(),
+    backgroundIncludeSubagents: z.boolean(),
   })
 
   constructor(ctx, config = {}) {
@@ -101,7 +165,11 @@ export default class ContextLayersCompaction extends CompactionEngine {
     this.overflowRetries = new WeakMap()
     this.overflowAgents = new WeakMap()
     this.assumedWindows = new Set()
+    this.backgroundTimers = new Map()
+    this.lastBackgroundAt = new WeakMap()
+    this.backgroundAbort = new AbortController()
     if (this.policy.auto) this.registerAutomaticCompaction()
+    if (this.policy.background) this.registerBackgroundCompaction()
   }
 
   registerAutomaticCompaction() {
@@ -158,6 +226,78 @@ export default class ContextLayersCompaction extends CompactionEngine {
       this.overflowRetries.set(agent, retries + 1)
       return { kind: 'retry' }
     })
+  }
+
+  registerBackgroundCompaction() {
+    const { ctx } = this
+    ctx.on('agent/status', ({ agent, status }) => {
+      if (status === 'idle') this.scheduleBackground(agent)
+      else this.cancelBackground(agent)
+    })
+    ctx.on('agent/disposed', ({ agent }) => {
+      this.cancelBackground(agent)
+      this.lastBackgroundAt.delete(agent)
+    })
+    ctx.effect(() => () => {
+      this.backgroundAbort.abort()
+      this.clearBackgroundTimers()
+    }, 'dsh-context-layers background compaction')
+  }
+
+  scheduleBackground(agent) {
+    if (this.backgroundAbort.signal.aborted) return
+    if (!this.policy.backgroundIncludeSubagents && isSubagentSession(agent.session)) return
+    if (!hasNewRealUserSinceCheckpoint(agent.session)) return
+
+    this.cancelBackground(agent)
+    const last = this.lastBackgroundAt.get(agent) ?? 0
+    const cooldown = Math.max(0, this.policy.backgroundMinIntervalMs - (Date.now() - last))
+    const delay = Math.max(this.policy.backgroundIdleDelayMs, cooldown)
+    const timer = setTimeout(() => {
+      if (this.backgroundTimers.get(agent) === timer) this.backgroundTimers.delete(agent)
+      void this.runBackground(agent)
+    }, delay)
+    this.backgroundTimers.set(agent, timer)
+  }
+
+  cancelBackground(agent) {
+    const timer = this.backgroundTimers.get(agent)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    this.backgroundTimers.delete(agent)
+  }
+
+  clearBackgroundTimers() {
+    for (const timer of this.backgroundTimers.values()) clearTimeout(timer)
+    this.backgroundTimers.clear()
+  }
+
+  async runBackground(agent) {
+    if (this.backgroundAbort.signal.aborted) return
+    if (!this.policy.backgroundIncludeSubagents && isSubagentSession(agent.session)) return
+    if (agent.status !== 'idle') return
+    if (!hasNewRealUserSinceCheckpoint(agent.session)) return
+
+    const last = this.lastBackgroundAt.get(agent) ?? 0
+    if (Date.now() - last < this.policy.backgroundMinIntervalMs) {
+      this.scheduleBackground(agent)
+      return
+    }
+
+    try {
+      const result = await this.compactNow(agent, this.backgroundAbort.signal, undefined, false)
+      if (!result) return
+      this.lastBackgroundAt.set(agent, Date.now())
+      this.ctx.logger.info(
+        `context-layers background compaction: replaced ${result.shadowedSeqs.length} surface nodes `
+        + `(seqs ${result.shadowedRange.start}-${result.shadowedRange.end}, ~${result.shadowedTokenCount} tokens)`,
+      )
+    } catch (error) {
+      if (this.backgroundAbort.signal.aborted) return
+      this.lastBackgroundAt.set(agent, Date.now())
+      const message = error instanceof Error ? error.message : String(error)
+      this.ctx.logger.warn(`context-layers background compaction failed: ${message}; continuing`)
+    }
   }
 
   async compactIfNeeded(agent, trigger, signal) {
@@ -275,7 +415,7 @@ export default class ContextLayersCompaction extends CompactionEngine {
     return this.compactRange(start, end, agent, signal)
   }
 
-  compactNow(agent, signal, sourceCommandId) {
+  compactNow(agent, signal, sourceCommandId, allowTokenFallback = true) {
     signal.throwIfAborted()
     try {
       return agent.runMaintenance(async agentSignal => {
@@ -283,9 +423,12 @@ export default class ContextLayersCompaction extends CompactionEngine {
         try {
           operationSignal.throwIfAborted()
           const measurement = this.ctx.tokenMeter.measure(agent.session)
-          const range = this.selectRange(agent.session, measurement, this.policy.retainTurns)
-            ?? this.selectTokenRange(agent.session, measurement, this.fallbackBudget(measurement))
+          const primary = this.selectRange(agent.session, measurement, this.policy.retainTurns)
+          const range = primary ?? (allowTokenFallback
+            ? this.selectTokenRange(agent.session, measurement, this.fallbackBudget(measurement))
+            : null)
           if (!range) return null
+          if (selectedTokenCount(agent.session, measurement, range) < MIN_COMPACT_TOKENS) return null
           return await compactSurfaceRegion(
             this.dependencies(),
             agent,

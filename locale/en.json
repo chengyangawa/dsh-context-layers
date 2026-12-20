@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Context layers",
-    "description": "Layered compaction that keeps a summary, working notes, task state, and recent user turns instead of replacing everything with one paragraph."
+    "description": "Layered compaction that keeps a summary, working notes, task state, and recent user turns, with idle background compaction instead of replacing everything with one paragraph."
   }
 }

@@ -202,3 +202,71 @@ test('provider-confirmed context overflow compacts and retries once', async t =>
   assert.doesNotMatch(text, /overflow first/)
   assert.equal(errors.length, 0)
 })
+
+test('manual compaction treats a tiny token-fallback range as no compactable history', async t => {
+  const summaries = []
+  const { ctx, errors } = await hostFixture(t, async function* (request) {
+    if (request.purpose === 'compaction') {
+      summaries.push(request)
+      yield* textResponse(checkpoint)
+      return
+    }
+    yield* textResponse('assistant ' + 'detail '.repeat(600))
+  }, { personaPrefix: 'system '.repeat(3000) })
+
+  await ctx.plugin(ContextLayersCompaction, {
+    auto: false,
+    background: false,
+    retainTurns: 2,
+    maxTokens: 512,
+  }).await()
+  const handle = await ctx.agents.create({
+    sessionId: SessionId('layered-tiny-fallback'),
+    meta: { agentPreset: 'test' },
+    agentOptions: { provider: 'test', model: 'test' },
+  })
+
+  for (const text of ['first request', 'second request ' + 'beta '.repeat(600)]) {
+    handle.agent.followup(user(text))
+    await handle.agent.whenIdle()
+  }
+
+  const result = await ctx.compaction.compactNow(handle.agent, new AbortController().signal)
+  assert.equal(result, null)
+  assert.equal(summaries.length, 0)
+  assert.equal(errors.length, 0)
+})
+
+test('manual compaction skips an older turn that is too small to summarize usefully', async t => {
+  const summaries = []
+  const { ctx, errors } = await hostFixture(t, async function* (request) {
+    if (request.purpose === 'compaction') {
+      summaries.push(request)
+      yield* textResponse(checkpoint)
+      return
+    }
+    yield* textResponse('ok')
+  })
+
+  await ctx.plugin(ContextLayersCompaction, {
+    auto: false,
+    background: false,
+    retainTurns: 2,
+    maxTokens: 512,
+  }).await()
+  const handle = await ctx.agents.create({
+    sessionId: SessionId('layered-tiny-turn'),
+    meta: { agentPreset: 'test' },
+    agentOptions: { provider: 'test', model: 'test' },
+  })
+
+  for (const text of ['old', 'newer', 'latest']) {
+    handle.agent.followup(user(text))
+    await handle.agent.whenIdle()
+  }
+
+  const result = await ctx.compaction.compactNow(handle.agent, new AbortController().signal)
+  assert.equal(result, null)
+  assert.equal(summaries.length, 0)
+  assert.equal(errors.length, 0)
+})

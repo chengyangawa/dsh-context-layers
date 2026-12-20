@@ -9,6 +9,10 @@ test('config defaults keep two turns and a bounded token fallback', () => {
   assert.equal(config.fallbackRetainTokens, 8192)
   assert.equal(config.maxTokens, 65536)
   assert.equal(config.auto, true)
+  assert.equal(config.background, true)
+  assert.equal(config.backgroundIdleDelayMs, 30_000)
+  assert.equal(config.backgroundMinIntervalMs, 300_000)
+  assert.equal(config.backgroundIncludeSubagents, false)
 })
 
 test('the trigger leaves room for the routed reply and resumes at the ratio', () => {
@@ -22,4 +26,8 @@ test('invalid configuration fails at construction', () => {
   assert.throws(() => resolveConfig({ retainTurns: -1 }), /retainTurns/)
   assert.throws(() => resolveConfig({ summarizationProvider: 'test' }), /both summarizationProvider and summarizationModel/)
   assert.throws(() => resolveConfig({ fallbackRetainTokens: 0 }), /fallbackRetainTokens/)
+  assert.throws(() => resolveConfig({ background: 'yes' }), /background must be a boolean/)
+  assert.throws(() => resolveConfig({ backgroundIdleDelayMs: -1 }), /backgroundIdleDelayMs/)
+  assert.throws(() => resolveConfig({ backgroundMinIntervalMs: 1.5 }), /backgroundMinIntervalMs/)
+  assert.throws(() => resolveConfig({ backgroundIncludeSubagents: 1 }), /backgroundIncludeSubagents/)
 })
