@@ -115,14 +115,17 @@ function assertSelectedSpanStable(deps, session, prepared) {
 }
 
 function commitBody(session, startSeq, lifecycle, summarized) {
-  const { start, end, shadowedSeqs, shadowedTokenCount, summary, rawOutput, provider, model, maxTokens, usage, checkpointMessage } = summarized
+  const { start, end, shadowedSeqs, shadowedTokenCount, summary, rawOutput, llmStreamCall, provider, model, maxTokens, usage, checkpointMessage } = summarized
   const { compactionId, sourceCommandId } = lifecycle
   const command = sourceCommandId === undefined ? {} : { sourceCommandId }
+  const callRecord = llmStreamCall === true
+    ? { rawOutput, llmStreamCall: true }
+    : rawOutput === undefined ? {} : { rawOutput }
   const summaryEvent = session.append('compaction/summary', {
     compactionId,
     ...command,
     summary,
-    rawOutput,
+    ...callRecord,
     shadowedRange: { start, end },
     shadowedSeqs: [...shadowedSeqs],
     shadowedTokenCount,

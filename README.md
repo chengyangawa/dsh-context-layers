@@ -25,7 +25,7 @@
 [当前用户轮次]
 ```
 
-`retainTurns` 只统计真实用户轮次（`source.kind === "user"`）。注入的记忆、时间上下文、上一份检查点和任务卡不占用保留额度。
+`retainTurns` 统计真正开启新轮次的用户侧消息：直接输入（`source.kind === "user"`），以及从 `next-turn` 队列开启轮次的 goal 继续轮次和 schedule 提醒。通过 `next-step` 注入的运行时上下文、技能目录、时间上下文、任务卡和 schedule 变更通知不占用保留额度。
 
 ## 功能
 
@@ -56,6 +56,7 @@
         retainTurns: 2
         fallbackRetainTokens: 8192
         maxTokens: 65536
+        headroomTokens: 65536
         defaultContextWindow: 1048576
         maxCompactionRetries: 1
         maxOverflowRetries: 1
@@ -84,6 +85,7 @@
 | `retainTurns` | `2` | 原样保留最近 N 个真实用户轮次 |
 | `fallbackRetainTokens` | `8192` | 近期尾部回退的 token 预算；同时不超过实测上下文的 25% |
 | `maxTokens` | `65536` | 摘要模型回复的最大 token 数；与内置压缩的默认预算一致，避免摘要和推理被截断 |
+| `headroomTokens` | `65536` | 压力阈值保留的额外安全余量；与内置压缩的默认值一致 |
 | `defaultContextWindow` | `1048576` | 适配器没有声明上下文窗口时使用的值 |
 | `maxCompactionRetries` | `1` | 按轮次保留压缩后，额外进行近期尾部压缩的次数 |
 | `maxOverflowRetries` | `1` | 模型确认上下文溢出后的重试次数 |
@@ -93,6 +95,8 @@
 | `backgroundIncludeSubagents` | `false` | 是否也为 `origin: "subagent"` 的会话运行后台整理 |
 
 `summarizationProvider` 和 `summarizationModel` 必须同时设置。它们默认使用当前会话实际路由的模型，然后使用 Agent 配置的模型。
+
+压力阈值是 `min(contextWindow * thresholdRatio, contextWindow - reserved - headroomTokens)`。默认 `headroomTokens` 为 65536，与内置 compaction-basic 一致。如果小窗口模型的 `contextWindow - reserved` 不大于 headroom，会没有压力预算；这时应调低 `headroomTokens`，或确认适配器已声明正确的 `contextWindow`。1M 窗口且预留 8K 时，阈值是 838,860；128K 窗口、预留 8K 时是 57,344。
 
 后台整理只在 Agent 真正空闲、且最近一份检查点之后出现了新的真实用户消息时运行。它只按 `retainTurns` 选择检查点之前的旧历史，不会为了凑够 token 而吃掉最近保留的轮次。新的用户轮次会取消尚未触发的空闲定时器；如果摘要请求已经开始，新输入会等待这次后台 maintenance 结束。待压缩范围少于 256 个 token 时会直接跳过，避免为了极短片段调用摘要模型却生成更大的检查点；这时 `/compact` 会返回 `No compactable history yet.`。
 
@@ -139,7 +143,8 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/generate-preset-overrides.
 
 ## 已知限制
 
-- 用户轮次判定故意只根据 `source.kind === "user"`。如果某个通道或外部适配器使用了自定义的 `source.kind`，除非它也使用标准来源，否则不会被算作真实用户轮次。
+- 用户轮次判定依赖会话日志里的 `next-turn` 入队记录：`source.kind === "user"` 的直接输入，以及真正从 `next-turn` 入队并开启轮次的 goal/schedule 等消息会计入；仅通过 `next-step` 注入的消息不会计入。如果某个通道绕过了标准入队记录，它的轮次可能无法被识别。
+- 摘要指令目前使用中文，非中文会话的检查点也会被要求用中文书写；XML 标签和空节占位符是跨插件契约的一部分。
 - 如果单个轮次本身就超过上下文窗口，保留整个轮次无法让它装下。token 尾部回退会处理这种情况，但可能会在工具调用安全的边界处切分该轮。
 - 不支持在模型切换时触发压力压缩。
 - 不做跨会话记忆。长期事实请通过 DSH 指令、技能或单独的记忆插件保存。
@@ -153,6 +158,6 @@ pnpm install
 pnpm test
 ```
 
-测试覆盖分层解析、按用户轮次和按 token 的选择、手动压缩、过短范围的跳过、自动压力压缩、空闲后台整理及其限频、上一份检查点合并、模型确认的上下文溢出恢复，以及针对四个内置预设生成的覆盖文件。
+测试覆盖分层解析、按用户轮次、next-turn 与 next-step 注入的区分、goal/schedule 轮次、按 token 的选择、headroom 压力阈值、手动压缩、过短范围的跳过、自动压力压缩、空闲后台整理及其限频、上一份检查点合并、模型确认的上下文溢出恢复、摘要事件的 llmStreamCall 标记，以及针对四个内置预设生成的覆盖文件。
 
 `src/region.js` 中的持久化事务遵循 `@deepseek-ai/dsh-compaction-basic` 的 DSH 压缩约定（MIT）。

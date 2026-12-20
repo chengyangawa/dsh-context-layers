@@ -16,6 +16,7 @@
  * restated. Regenerate this file after upgrading DSH.
  */
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -24,7 +25,8 @@ if (!installDir) {
   throw new Error('DSH_INSTALL_DIR is not set; run this script from the DSH runtime environment')
 }
 
-const webAppDir = path.resolve(installDir, '..', 'dsh-web-app')
+const requireFromInstall = createRequire(path.join(installDir, 'package.json'))
+const webAppDir = path.dirname(requireFromInstall.resolve('@deepseek-ai/dsh-web-app/package.json'))
 const installManifest = JSON.parse(fs.readFileSync(path.join(installDir, 'package.json'), 'utf8'))
 const presets = ['standard', 'ptc', 'minimal', 'cordis']
 const outputPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'cordis.patch.yml')

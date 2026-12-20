@@ -105,6 +105,7 @@ export async function summarizeLayered(ctx, session, agent, messages, config, si
   return {
     summary: [{ type: 'text', text: parsed.raw }],
     rawOutput,
+    llmStreamCall: true,
     provider: target.provider,
     model: target.model,
     maxTokens: config.maxTokens,

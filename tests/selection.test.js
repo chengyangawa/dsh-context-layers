@@ -29,6 +29,65 @@ test('keeps the latest N real user turns and compacts everything before them', (
   assert.deepEqual(selectSurfaceRange(input(nodes, events, { retainTurns: 0 })), { start: 1, end: 6, startIdx: 1, endIdx: 6 })
 })
 
+test('goal and schedule messages that wake a turn count as real turns', () => {
+  const nodes = [0, 1, 2, 3, 4, 5, 6]
+  const events = {
+    0: ev('system/message'),
+    1: user('goal'), 2: ev('assistant/message'),
+    3: user('goal'), 4: ev('assistant/message'),
+    5: user('schedule'), 6: ev('assistant/message'),
+  }
+  for (const seq of [1, 3, 5]) events[seq].data.id = `wake-${seq}`
+  const wakingIds = new Set(['wake-1', 'wake-3', 'wake-5'])
+  assert.deepEqual(
+    selectSurfaceRange(input(nodes, events, { wakingIds })),
+    { start: 1, end: 2, startIdx: 1, endIdx: 2 },
+  )
+  assert.deepEqual(
+    selectSurfaceRange(input(nodes, events)),
+    { start: 1, end: 2, startIdx: 1, endIdx: 2 },
+  )
+})
+
+test('one human turn plus goal turns keeps the last two real turns', () => {
+  const nodes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  const events = {
+    0: ev('system/message'),
+    1: user(), 2: ev('assistant/message'),
+    3: user('goal'), 4: ev('assistant/message'),
+    5: user('goal'), 6: ev('assistant/message'),
+    7: user('goal'), 8: ev('assistant/message'),
+    9: ev('assistant/message'),
+  }
+  for (const seq of [3, 5, 7]) events[seq].data.id = `goal-${seq}`
+  const wakingIds = new Set(['goal-3', 'goal-5', 'goal-7'])
+  assert.deepEqual(
+    selectSurfaceRange(input(nodes, events, { wakingIds })),
+    { start: 1, end: 4, startIdx: 1, endIdx: 4 },
+  )
+})
+
+test('a schedule notice that did not wake a turn does not consume retention', () => {
+  const nodes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  const events = {
+    0: ev('system/message'),
+    1: user(), 2: ev('assistant/message'),
+    3: user(), 4: ev('assistant/message'),
+    5: user('schedule'), 6: ev('assistant/message'),
+    7: user(), 8: ev('assistant/message'),
+    9: ev('assistant/message'),
+  }
+  events[1].data.id = 'u1'
+  events[3].data.id = 'u2'
+  events[5].data.id = 'notice'
+  events[7].data.id = 'u3'
+  const wakingIds = new Set(['u1', 'u2', 'u3'])
+  assert.deepEqual(
+    selectSurfaceRange(input(nodes, events, { wakingIds })),
+    { start: 1, end: 2, startIdx: 1, endIdx: 2 },
+  )
+})
+
 test('injected messages do not consume the retention budget', () => {
   const nodes = [10, 20, 30, 40, 50, 60]
   const events = {

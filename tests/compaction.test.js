@@ -60,6 +60,11 @@ test('manual layered compaction keeps the latest two real user turns and commits
   assert.match(text, /<context-task>目标：继续当前任务/)
   assert.match(text, /second request/)
   assert.match(text, /third request/)
+
+  const summaryEvent = Array.from({ length: handle.agent.session.seq }, (_, seq) =>
+    handle.agent.session.eventAt(seq)).find(event => event?.type === 'compaction/summary')
+  assert.equal(summaryEvent?.data.llmStreamCall, true)
+  assert.ok(Array.isArray(summaryEvent?.data.rawOutput))
   assert.equal(errors.length, 0)
 })
 
@@ -268,5 +273,48 @@ test('manual compaction skips an older turn that is too small to summarize usefu
   const result = await ctx.compaction.compactNow(handle.agent, new AbortController().signal)
   assert.equal(result, null)
   assert.equal(summaries.length, 0)
+  assert.equal(errors.length, 0)
+})
+
+test('a failed summary leaves the surface unchanged and records the failed attempt', async t => {
+  const { ctx, errors } = await hostFixture(t, async function* (request) {
+    if (request.purpose === 'compaction') {
+      yield* textResponse('plain prose without a checkpoint')
+      return
+    }
+    yield* textResponse('assistant reply ' + 'detail '.repeat(120))
+  })
+
+  await ctx.plugin(ContextLayersCompaction, {
+    auto: false,
+    background: false,
+    retainTurns: 2,
+    maxTokens: 512,
+  }).await()
+  const handle = await ctx.agents.create({
+    sessionId: SessionId('layered-summary-failure'),
+    meta: { agentPreset: 'test' },
+    agentOptions: { provider: 'test', model: 'test' },
+  })
+
+  for (const text of ['failure first ' + 'alpha '.repeat(300), 'failure second ' + 'beta '.repeat(100), 'failure third ' + 'gamma '.repeat(100)]) {
+    handle.agent.followup(user(text))
+    await handle.agent.whenIdle()
+  }
+
+  const before = [...handle.agent.session.surface.nodes]
+  await assert.rejects(
+    ctx.compaction.compactNow(handle.agent, new AbortController().signal),
+    /could not produce a smaller summary/,
+  )
+  assert.deepEqual([...handle.agent.session.surface.nodes], before)
+  const text = JSON.stringify(handle.agent.session.deriveMessages())
+  assert.match(text, /failure first/)
+  assert.match(text, /failure second/)
+  assert.match(text, /failure third/)
+
+  const end = Array.from({ length: handle.agent.session.seq }, (_, seq) =>
+    handle.agent.session.eventAt(seq)).find(event => event?.type === 'compaction/end')
+  assert.match(end?.data.error, /layered summary: missing <context-checkpoint> wrapper/)
   assert.equal(errors.length, 0)
 })

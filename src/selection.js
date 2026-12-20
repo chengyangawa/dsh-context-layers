@@ -7,8 +7,12 @@
  * consume the retention budget.
  */
 
-export function isRealUserEvent(event) {
-  return event?.type === 'user/message' && event.data?.source?.kind === 'user'
+export function isRealUserEvent(event, wakingIds) {
+  if (event?.type !== 'user/message') return false
+  const kind = event.data?.source?.kind
+  if (kind === 'user') return true
+  if (wakingIds === undefined) return kind === 'goal' || kind === 'schedule'
+  return wakingIds.has(event.data?.id) === true
 }
 
 /**
@@ -18,9 +22,10 @@ export function isRealUserEvent(event) {
  * @param {(seq: *) => boolean} input.balancedBefore
  * @param {(seq: *) => boolean} input.balancedAfter
  * @param {number} input.retainTurns number of latest real user turns to keep
+ * @param {ReadonlySet<string>} [input.wakingIds] message ids that opened a turn
  */
 export function selectSurfaceRange(input) {
-  const { nodes, eventAt, balancedBefore, balancedAfter, retainTurns } = input
+  const { nodes, eventAt, balancedBefore, balancedAfter, retainTurns, wakingIds } = input
   if (!nodes.length) return null
   const firstEvent = eventAt(nodes[0])
   if (!firstEvent) return null
@@ -29,7 +34,7 @@ export function selectSurfaceRange(input) {
 
   const userIndices = []
   for (let index = firstIdx; index < nodes.length; index += 1) {
-    if (isRealUserEvent(eventAt(nodes[index]))) userIndices.push(index)
+    if (isRealUserEvent(eventAt(nodes[index]), wakingIds)) userIndices.push(index)
   }
 
   const keep = Number.isFinite(retainTurns) ? Math.max(0, Math.floor(retainTurns)) : 0

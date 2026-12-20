@@ -24,6 +24,7 @@ const DEFAULTS = Object.freeze({
   thresholdRatio: 0.8,
   defaultContextWindow: 1_048_576,
   maxTokens: 65_536,
+  headroomTokens: 65_536,
   retainTurns: 2,
   fallbackRetainTokens: 8_192,
   maxCompactionRetries: 1,
@@ -39,6 +40,7 @@ export function resolveConfig(config = {}) {
     thresholdRatio: config.thresholdRatio ?? DEFAULTS.thresholdRatio,
     defaultContextWindow: config.defaultContextWindow ?? DEFAULTS.defaultContextWindow,
     maxTokens: config.maxTokens ?? DEFAULTS.maxTokens,
+    headroomTokens: config.headroomTokens ?? DEFAULTS.headroomTokens,
     retainTurns: config.retainTurns ?? DEFAULTS.retainTurns,
     fallbackRetainTokens: config.fallbackRetainTokens ?? DEFAULTS.fallbackRetainTokens,
     maxCompactionRetries: config.maxCompactionRetries ?? DEFAULTS.maxCompactionRetries,
@@ -59,6 +61,9 @@ export function resolveConfig(config = {}) {
   }
   if (!Number.isInteger(resolved.maxTokens) || resolved.maxTokens <= 0) {
     throw new Error('dsh-context-layers: maxTokens must be a positive integer')
+  }
+  if (!Number.isInteger(resolved.headroomTokens) || resolved.headroomTokens < 0) {
+    throw new Error('dsh-context-layers: headroomTokens must be a non-negative integer')
   }
   if (!Number.isInteger(resolved.retainTurns) || resolved.retainTurns < 0) {
     throw new Error('dsh-context-layers: retainTurns must be a non-negative integer')
@@ -90,10 +95,14 @@ export function resolveConfig(config = {}) {
   return resolved
 }
 
-export function compactionThreshold({ contextWindow, ratio, reserved }) {
+export function compactionThreshold({ contextWindow, ratio, reserved, headroom = 0 }) {
   const fits = contextWindow - reserved
   if (fits <= 0) throw new Error(`a ${reserved}-token reply leaves no room in a ${contextWindow}-token window`)
-  return Math.floor(Math.min(contextWindow * ratio, fits))
+  const pressureBudget = fits - headroom
+  if (pressureBudget <= 0) {
+    throw new Error(`a ${reserved}-token reply and ${headroom} headroom tokens leave no pressure budget in a ${contextWindow}-token window`)
+  }
+  return Math.floor(Math.min(contextWindow * ratio, pressureBudget))
 }
 
 function targetFor(agent) {
@@ -110,17 +119,41 @@ function isSubagentSession(session) {
 }
 
 /**
+ * Identify user-role messages that actually opened a turn by claiming the
+ * next-turn inbox. This includes goal continuation rounds and scheduled
+ * reminders, while excluding next-step injections such as task cards, runtime
+ * context, and schedule-change notices.
+ */
+function wakingMessageIds(session) {
+  const pending = []
+  const waking = new Set()
+  for (let seq = 0; seq < session.seq; seq += 1) {
+    const event = session.eventAt(seq)
+    if (event?.type !== 'agent/inbox/spliced' || event.data?.target !== 'next-turn') continue
+    const { start, removedCount = 0, inserted = [], outcome } = event.data
+    const removed = pending.splice(start, removedCount, ...inserted)
+    if (removedCount > 0 && outcome !== 'canceled') {
+      for (const message of removed) {
+        if (typeof message?.id === 'string') waking.add(message.id)
+      }
+    }
+  }
+  return waking
+}
+
+/**
  * Background compaction should only fold history that has not already been
  * folded. A compaction checkpoint gets a newer seq than the retained tail, so
  * a real user message newer than the newest checkpoint means new work exists.
  */
 function hasNewRealUserSinceCheckpoint(session) {
+  const wakingIds = wakingMessageIds(session)
   let lastCheckpoint = -1
   let lastUser = -1
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(seq)
     if (event?.type !== 'user/message') continue
-    if (isRealUserEvent(event)) lastUser = seq
+    if (isRealUserEvent(event, wakingIds)) lastUser = seq
     else if (isCompactCheckpointSource(event.data?.source)) {
       lastCheckpoint = seq
     }
@@ -146,6 +179,7 @@ export default class ContextLayersCompaction extends CompactionEngine {
     thresholdRatio: z.number(),
     defaultContextWindow: z.natural(),
     maxTokens: z.natural(),
+    headroomTokens: z.natural(),
     retainTurns: z.natural(),
     fallbackRetainTokens: z.natural(),
     maxCompactionRetries: z.natural(),
@@ -326,7 +360,12 @@ export default class ContextLayersCompaction extends CompactionEngine {
     const reserved = agent.session.requestHeader()?.config.maxTokens ?? info.defaultMaxTokens ?? 0
     let threshold
     try {
-      threshold = compactionThreshold({ contextWindow, ratio: this.policy.thresholdRatio, reserved })
+      threshold = compactionThreshold({
+        contextWindow,
+        ratio: this.policy.thresholdRatio,
+        reserved,
+        headroom: this.policy.headroomTokens,
+      })
     } catch (error) {
       throw new Error(`context-layers: ${key}: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -372,6 +411,7 @@ export default class ContextLayersCompaction extends CompactionEngine {
       balancedBefore: seq => toolPairingBalancedBefore(session, seq),
       balancedAfter: seq => toolPairingBalancedAfter(session, seq),
       retainTurns,
+      wakingIds: wakingMessageIds(session),
     })
     return selected && { start: selected.start, end: selected.end }
   }

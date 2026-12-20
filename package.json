@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-layers",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Drop-in layered context compaction for every shipped DeepSeek Harness agent preset: summary, working notes, task state, recent turns, and idle background compaction",
   "private": true,
   "license": "MIT",
