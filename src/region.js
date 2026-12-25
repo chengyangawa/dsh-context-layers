@@ -16,6 +16,8 @@ import {
   toolPairingBalancedBefore,
 } from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
+import { SummarySizeError } from './summary.js'
+import { historyFor } from './history.js'
 
 function eventAt(session, seq) {
   const event = session.eventAt(seq)
@@ -33,6 +35,9 @@ export function validateSurfaceRegion(session, start, end) {
   if (startIdx === -1) throw new Error(`layered compaction: start seq ${start} not found in surface`)
   if (endIdx === -1) throw new Error(`layered compaction: end seq ${end} not found in surface`)
   if (startIdx > endIdx) throw new Error(`layered compaction: start seq ${start} is after end seq ${end}`)
+  if (startIdx === 0 && eventAt(session, start).type === 'system/message') {
+    throw new Error('layered compaction: range includes the protected system head')
+  }
   if (!toolPairingBalancedBefore(session, nodes[startIdx])) {
     throw new Error(`layered compaction: start seq ${start} would split a tool-call/result pair`)
   }
@@ -43,24 +48,7 @@ export function validateSurfaceRegion(session, start, end) {
 }
 
 export function inspectEntryState(session) {
-  let openTurn = null
-  let turnKnown = false
-  let unmatchedStart
-  let lockKnown = false
-  let latestEndSeedSeq
-  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
-    const event = eventAt(session, seq)
-    if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') latestEndSeedSeq = event.seq
-    if (!lockKnown) {
-      if (event.type === 'compaction/start') { unmatchedStart = event.seq; lockKnown = true }
-      else if (event.type === 'compaction/end') lockKnown = true
-    }
-    if (!turnKnown) {
-      if (event.type === 'turn/start') { openTurn = event.data.turn; turnKnown = true }
-      else if (event.type === 'turn/end') turnKnown = true
-    }
-    if (turnKnown && lockKnown && latestEndSeedSeq !== undefined) break
-  }
+  const { openTurn, unmatchedStart, latestEndSeedSeq } = historyFor(session)
   return { openTurn, unmatchedStart, latestEndSeedSeq }
 }
 
@@ -71,6 +59,12 @@ export function assertNoActiveCompaction(session, stage) {
   throw new ManualCompactionError('busy', `${stage}: compaction already in progress; the session compaction lock is already active`)
 }
 
+function deriveMessages(session, seqs) {
+  // Session messages are immutable. Keep nulls so each entry still describes
+  // its original surface position even when that event derives no message.
+  return seqs.map(seq => session.deriveEventMessage(eventAt(session, seq)))
+}
+
 function prepare(deps, session, selection) {
   const measurement = deps.meter.measure(session)
   const selectedNodes = measurement.nodes.slice(selection.startIdx, selection.endIdx + 1)
@@ -78,20 +72,24 @@ function prepare(deps, session, selection) {
     || selectedNodes.some((node, index) => node.seq !== selection.shadowedSeqs[index])) {
     throw new SurfaceChangedError('layered compaction: selected surface changed before summarization began')
   }
+  const selectedMessages = deriveMessages(session, selection.shadowedSeqs)
   return {
     ...selection,
     measurement,
     selectedNodes,
+    contentGeneration: session.surface.contentGeneration,
+    selectedMessages,
     shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.heuristicTokens, 0),
     shadowedRouteTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
-    messages: selection.shadowedSeqs
-      .map(seq => session.deriveEventMessage(eventAt(session, seq)))
-      .filter(message => message !== null),
+    messages: selectedMessages.filter(message => message !== null),
+    messageSeqs: selection.shadowedSeqs.filter((_, i) => selectedMessages[i] !== null),
   }
 }
 
 function assertWholeSurfaceUnchanged(deps, session, prepared) {
-  if (!isDeepStrictEqual(deps.meter.measure(session).nodes, prepared.measurement.nodes)) {
+  // Generation covers same-cost projections; the meter also catches appends.
+  if (session.surface.contentGeneration !== prepared.contentGeneration
+    || !isDeepStrictEqual(deps.meter.measure(session).nodes, prepared.measurement.nodes)) {
     throw new SurfaceChangedError('layered compaction: session surface changed during summarization')
   }
 }
@@ -106,11 +104,23 @@ function assertSelectedSpanStable(deps, session, prepared) {
   if (!isDeepStrictEqual([...current.shadowedSeqs], [...prepared.shadowedSeqs])) {
     throw new SurfaceChangedError('layered compaction: the selected span changed during summarization')
   }
-  if (!isDeepStrictEqual(
-    deps.meter.measure(session).nodes.slice(current.startIdx, current.endIdx + 1),
-    prepared.selectedNodes,
-  )) {
+  const selectedNodes = deps.meter.measure(session).nodes.slice(current.startIdx, current.endIdx + 1)
+  if (!isDeepStrictEqual(selectedNodes, prepared.selectedNodes)
+    || !isDeepStrictEqual(deriveMessages(session, current.shadowedSeqs), prepared.selectedMessages)) {
     throw new SurfaceChangedError('layered compaction: the selected span was rewritten during summarization')
+  }
+}
+
+// Race only the read-only model work, never the transaction or its flush.
+export async function interruptibleSummary(summarize, signal) {
+  signal.throwIfAborted()
+  const { promise, reject } = Promise.withResolvers()
+  const abort = () => reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    return await Promise.race([promise, summarize()])
+  } finally {
+    signal.removeEventListener('abort', abort)
   }
 }
 
@@ -176,23 +186,30 @@ export async function compactSurfaceRegion(deps, agent, start, end, options, sig
     for (let retries = 0; ; retries += 1) {
       signal?.throwIfAborted()
       try {
-        const summary = await deps.summarize(prepared.messages, agent, signal)
+        const summarize = () => deps.summarize(prepared.messages, agent, signal, prepared.messageSeqs)
+        const summary = options.beforeCommit ? await interruptibleSummary(summarize, signal) : await summarize()
         const checkpointMessage = createUserMessage({ content: deps.frame(summary.summary), source: compactCheckpointSource(lifecycle.compactionId, options.sourceCommandId) })
         const framedTokens = deps.meter.estimateMessage(checkpointMessage)
         if (framedTokens >= prepared.shadowedRouteTokenCount) {
-          throw new Error(`layered compaction: summary is not smaller than the shadowed content (${framedTokens} estimated framed tokens >= ${prepared.shadowedRouteTokenCount})`)
+          throw new SummarySizeError(`layered compaction: summary is not smaller than the shadowed content (${framedTokens} estimated framed tokens >= ${prepared.shadowedRouteTokenCount})`)
+        }
+        if (options.minSavingsTokens !== undefined && prepared.shadowedRouteTokenCount - framedTokens < options.minSavingsTokens) {
+          throw new SummarySizeError('layered compaction: background summary does not save enough tokens to replace history')
         }
         summarized = { ...prepared, ...summary, checkpointMessage }
         break
       } catch (error) {
-        if (signal?.aborted || retries >= 2) throw error
+        if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED') throw error
         assertStable(deps, session, prepared)
+        if (retries >= 2) throw error
         if (!deps.recover(error, agent, prepared.shadowedSeqs, signal)) throw error
         prepared = prepare(deps, session, validateSurfaceRegion(session, prepared.start, prepared.end))
       }
     }
-    if (options.owner === null) signal?.throwIfAborted()
-    assertStable(deps, session, summarized)
+    signal?.throwIfAborted()
+    assertStable(deps, session, prepared)
+    signal?.throwIfAborted()
+    options.beforeCommit?.()
     stage = 'commit'
     const pending = commitBody(session, startEvent.seq, lifecycle, summarized)
     closing = true
@@ -216,6 +233,9 @@ export async function compactSurfaceRegion(deps, agent, start, end, options, sig
   }
   if (options.owner === null) signal?.throwIfAborted()
   if (failure) {
+    if (options.owner !== null && failure.stage === 'commit') {
+      throw new Error('layered compaction: commit failed', { cause: failure.error })
+    }
     if (options.owner !== null) throw failure.error
     if (failure.stage === 'commit') throw new ManualCompactionError('commit', 'manual compaction did not commit cleanly', { cause: failure.error })
     if (failure.error instanceof SurfaceChangedError) throw new ManualCompactionError('changed', 'the compacted history changed during manual compaction', { cause: failure.error })

@@ -13,6 +13,7 @@ const checkpoint = `<context-checkpoint version="1">
 
 const filler = 'context '.repeat(300)
 const reply = 'assistant reply ' + 'detail '.repeat(150)
+const permissive = { backgroundPressureRatio: 0, backgroundMinNewTokens: 256, backgroundMinSavingsTokens: 32, backgroundSummaryMaxTokens: 256 }
 
 function user(text) {
   return createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
@@ -46,6 +47,53 @@ async function addTurns(handle, texts) {
   }
 }
 
+for (const mode of ['followup', 'steer', 'timeout', 'manual']) {
+  test(`${mode}: only background summaries yield before commit`, async t => {
+    const gate = Promise.withResolvers()
+    let summarySignal
+    let conversations = 0
+    const { ctx, errors } = await hostFixture(t, async function* (request) {
+      if (request.purpose === 'compaction') {
+        summarySignal = request.signal
+        await gate.promise // Simulate an adapter ignoring cancellation.
+        yield* textResponse(checkpoint)
+      } else {
+        conversations++
+        yield* textResponse(reply)
+      }
+    })
+    await ctx.plugin(ContextLayersCompaction, {
+      ...permissive,
+      auto: false, backgroundTimeoutMs: mode === 'timeout' ? 60 : 10_000,
+    }).await()
+    const handle = await ctx.agents.create({
+      sessionId: SessionId(`yield-${mode}`), meta: { agentPreset: 'test' },
+      agentOptions: { provider: 'test', model: 'test' },
+    })
+    const { agent } = handle
+    await addTurns(handle, [filler, filler, filler])
+    const manual = mode === 'manual'
+    const run = manual ? ctx.compaction.compactNow(agent, new AbortController().signal) : ctx.compaction.runBackground(agent)
+    try {
+      await waitFor(() => summarySignal)
+      if (mode !== 'timeout') agent[mode === 'steer' ? 'steer' : 'followup'](user('urgent'))
+      if (manual) {
+        assert.equal(summarySignal.aborted, false)
+        assert.equal(conversations, 3)
+      } else {
+        await waitFor(() => summarySignal.aborted && (mode === 'timeout' || conversations === 4))
+        await waitFor(() => agent.session.snapshotEvents().some(e => e.type === 'compaction/end' && e.data.error))
+      }
+    } finally {
+      gate.resolve()
+      await run
+      await agent.whenIdle()
+    }
+    assert.equal(successfulCompactions(agent.session), manual ? 1 : 0)
+    assert.equal(errors.length, 0)
+  })
+}
+
 test('idle background compaction folds old history after a new turn and keeps the last two', async t => {
   const summaries = []
   const { ctx, errors } = await hostFixture(t, async function* (request) {
@@ -58,6 +106,7 @@ test('idle background compaction folds old history after a new turn and keeps th
   })
 
   await ctx.plugin(ContextLayersCompaction, {
+    ...permissive,
     auto: false,
     background: true,
     backgroundIdleDelayMs: 5,
@@ -117,6 +166,7 @@ test('background compaction respects the minimum interval between runs', async t
   })
 
   await ctx.plugin(ContextLayersCompaction, {
+    ...permissive,
     auto: false,
     background: true,
     backgroundIdleDelayMs: 5,
@@ -155,6 +205,7 @@ test('a manual compaction suppresses an immediate redundant background run', asy
   })
 
   await ctx.plugin(ContextLayersCompaction, {
+    ...permissive,
     auto: false,
     background: true,
     backgroundIdleDelayMs: 200,
@@ -192,6 +243,7 @@ test('background compaction skips subagent sessions by default', async t => {
   })
 
   await ctx.plugin(ContextLayersCompaction, {
+    ...permissive,
     auto: false,
     background: true,
     backgroundIdleDelayMs: 5,
@@ -212,4 +264,32 @@ test('background compaction skips subagent sessions by default', async t => {
   assert.equal(summaries.length, 0)
   assert.equal(successfulCompactions(handle.agent.session), 0)
   assert.equal(errors.length, 0)
+})
+
+test('default background skips a short session while manual compaction still works', async t => {
+  let summaries = 0
+  const { ctx } = await hostFixture(t, async function* (request) {
+    if (request.purpose === 'compaction') summaries++
+    yield* textResponse(request.purpose === 'compaction' ? checkpoint : reply)
+  })
+  await ctx.plugin(ContextLayersCompaction, { auto: false, backgroundIdleDelayMs: 2000 }).await()
+  const handle = await ctx.agents.create({ sessionId: SessionId('background-small'), agentOptions: { provider: 'test', model: 'test' } })
+  await addTurns(handle, [filler, filler, filler])
+  await ctx.compaction.runBackground(handle.agent)
+  assert.equal(summaries, 0)
+  assert.equal(handle.agent.session.snapshotEvents().some(event => event.type === 'compaction/start'), false)
+  assert.ok(await ctx.compaction.compactNow(handle.agent, new AbortController().signal))
+  assert.equal(summaries, 1)
+})
+
+test('background pressure gate can skip large enough new history on a warm-sized window', async t => {
+  const { ctx } = await hostFixture(t, async function* (request) {
+    assert.notEqual(request.purpose, 'compaction')
+    yield* textResponse(reply)
+  })
+  await ctx.plugin(ContextLayersCompaction, { ...permissive, auto: false, backgroundPressureRatio: 0.5 }).await()
+  const handle = await ctx.agents.create({ sessionId: SessionId('background-pressure-gate'), agentOptions: { provider: 'test', model: 'test' } })
+  await addTurns(handle, [filler, filler, filler])
+  await ctx.compaction.runBackground(handle.agent)
+  assert.equal(handle.agent.session.snapshotEvents().some(event => event.type === 'compaction/start'), false)
 })

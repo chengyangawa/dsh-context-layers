@@ -9,7 +9,7 @@
  *
  * The generated bundle patch:
  *   1. inserts the context-layers row at the profile root, disabled;
- *   2. overrides the four shipped presets so their isolated compaction group
+ *   2. overrides the five shipped presets so their isolated compaction group
  *      uses dsh-context-layers instead of @deepseek-ai/dsh-compaction-basic.
  *
  * A preset override replaces the whole config, so every shipped plugin row is
@@ -28,7 +28,7 @@ if (!installDir) {
 const requireFromInstall = createRequire(path.join(installDir, 'package.json'))
 const webAppDir = path.dirname(requireFromInstall.resolve('@deepseek-ai/dsh-web-app/package.json'))
 const installManifest = JSON.parse(fs.readFileSync(path.join(installDir, 'package.json'), 'utf8'))
-const presets = ['standard', 'ptc', 'minimal', 'cordis']
+const presets = ['standard', 'chat', 'ptc', 'minimal', 'cordis']
 const outputPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'cordis.patch.yml')
 
 function overrideFor(id) {

@@ -5,15 +5,19 @@ import {
   toolPairingBalancedAfter,
   toolPairingBalancedBefore,
 } from '@deepseek-ai/dsh-compaction'
-import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import { Service } from '@deepseek-ai/cordis'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { frameLayeredCheckpoint } from './checkpoint.js'
+import { historyFor } from './history.js'
 import {
   assertNoActiveCompaction,
   compactSurfaceRegion,
+  interruptibleSummary,
 } from './region.js'
 import { isRealUserEvent, selectSurfaceRange, selectTokenSurfaceRange } from './selection.js'
-import { summarizeLayered } from './summary.js'
+import { SummaryBudgetError, SummarySizeError, summarizeLayered } from './summary.js'
+import { continuityMessage, continuityProjection } from './continuity.js'
 
 // The layered checkpoint framing and three sections already cost roughly a
 // hundred tokens. Below this, a summary cannot reliably be smaller than the
@@ -31,8 +35,15 @@ const DEFAULTS = Object.freeze({
   maxOverflowRetries: 1,
   background: true,
   backgroundIdleDelayMs: 30_000,
+  backgroundTimeoutMs: 120_000,
   backgroundMinIntervalMs: 300_000,
   backgroundIncludeSubagents: false,
+  backgroundPressureRatio: 0.5,
+  backgroundMinNewTokens: 4096,
+  backgroundMinSavingsTokens: 2048,
+  backgroundSummaryMaxTokens: 2048,
+  restoreWorkspace: true,
+  rememberDecisions: true,
 })
 
 export function resolveConfig(config = {}) {
@@ -50,8 +61,15 @@ export function resolveConfig(config = {}) {
     auto: config.auto ?? true,
     background: config.background ?? DEFAULTS.background,
     backgroundIdleDelayMs: config.backgroundIdleDelayMs ?? DEFAULTS.backgroundIdleDelayMs,
+    backgroundTimeoutMs: config.backgroundTimeoutMs ?? DEFAULTS.backgroundTimeoutMs,
     backgroundMinIntervalMs: config.backgroundMinIntervalMs ?? DEFAULTS.backgroundMinIntervalMs,
     backgroundIncludeSubagents: config.backgroundIncludeSubagents ?? DEFAULTS.backgroundIncludeSubagents,
+    backgroundPressureRatio: config.backgroundPressureRatio ?? DEFAULTS.backgroundPressureRatio,
+    backgroundMinNewTokens: config.backgroundMinNewTokens ?? DEFAULTS.backgroundMinNewTokens,
+    backgroundMinSavingsTokens: config.backgroundMinSavingsTokens ?? DEFAULTS.backgroundMinSavingsTokens,
+    backgroundSummaryMaxTokens: config.backgroundSummaryMaxTokens ?? DEFAULTS.backgroundSummaryMaxTokens,
+    restoreWorkspace: config.restoreWorkspace ?? DEFAULTS.restoreWorkspace,
+    rememberDecisions: config.rememberDecisions ?? DEFAULTS.rememberDecisions,
   }
   if (!Number.isFinite(resolved.thresholdRatio) || resolved.thresholdRatio <= 0 || resolved.thresholdRatio > 1) {
     throw new Error('dsh-context-layers: thresholdRatio must be greater than 0 and at most 1')
@@ -83,11 +101,23 @@ export function resolveConfig(config = {}) {
   if (!Number.isInteger(resolved.backgroundIdleDelayMs) || resolved.backgroundIdleDelayMs < 0) {
     throw new Error('dsh-context-layers: backgroundIdleDelayMs must be a non-negative integer')
   }
+  if (!Number.isInteger(resolved.backgroundTimeoutMs) || resolved.backgroundTimeoutMs <= 0 || resolved.backgroundTimeoutMs > 2_147_483_647) {
+    throw new Error('dsh-context-layers: backgroundTimeoutMs must be a positive timer interval')
+  }
   if (!Number.isInteger(resolved.backgroundMinIntervalMs) || resolved.backgroundMinIntervalMs < 0) {
     throw new Error('dsh-context-layers: backgroundMinIntervalMs must be a non-negative integer')
   }
   if (typeof resolved.backgroundIncludeSubagents !== 'boolean') {
     throw new Error('dsh-context-layers: backgroundIncludeSubagents must be a boolean')
+  }
+  if (!Number.isFinite(resolved.backgroundPressureRatio) || resolved.backgroundPressureRatio < 0 || resolved.backgroundPressureRatio > 1) {
+    throw new Error('dsh-context-layers: backgroundPressureRatio must be between 0 and 1')
+  }
+  for (const key of ['backgroundMinNewTokens', 'backgroundMinSavingsTokens', 'backgroundSummaryMaxTokens']) {
+    if (!Number.isSafeInteger(resolved[key]) || resolved[key] < 1) throw new Error(`dsh-context-layers: ${key} must be a positive integer`)
+  }
+  for (const key of ['restoreWorkspace', 'rememberDecisions']) {
+    if (typeof resolved[key] !== 'boolean') throw new Error(`dsh-context-layers: ${key} must be a boolean`)
   }
   if ((resolved.summarizationProvider === '') !== (resolved.summarizationModel === '')) {
     throw new Error('dsh-context-layers: set both summarizationProvider and summarizationModel, or neither')
@@ -114,31 +144,17 @@ function targetFor(agent) {
   return undefined
 }
 
-function isSubagentSession(session) {
-  return session?.header?.origin === 'subagent'
+function switchHeader(previous, selection) {
+  if (!previous?.config.provider || !selection?.provider || !selection.model) return undefined
+  if (previous.config.provider === selection.provider && previous.config.model === selection.model) return undefined
+  const config = { ...previous.config, ...selection }
+  if (selection.reasoningEffort === undefined) delete config.reasoningEffort
+  if (previous.adapterDefaults?.maxTokens) delete config.maxTokens
+  return { config, ...(previous.tools === undefined ? {} : { tools: previous.tools }) }
 }
 
-/**
- * Identify user-role messages that actually opened a turn by claiming the
- * next-turn inbox. This includes goal continuation rounds and scheduled
- * reminders, while excluding next-step injections such as task cards, runtime
- * context, and schedule-change notices.
- */
-function wakingMessageIds(session) {
-  const pending = []
-  const waking = new Set()
-  for (let seq = 0; seq < session.seq; seq += 1) {
-    const event = session.eventAt(seq)
-    if (event?.type !== 'agent/inbox/spliced' || event.data?.target !== 'next-turn') continue
-    const { start, removedCount = 0, inserted = [], outcome } = event.data
-    const removed = pending.splice(start, removedCount, ...inserted)
-    if (removedCount > 0 && outcome !== 'canceled') {
-      for (const message of removed) {
-        if (typeof message?.id === 'string') waking.add(message.id)
-      }
-    }
-  }
-  return waking
+function isSubagentSession(session) {
+  return session?.header?.origin === 'subagent'
 }
 
 /**
@@ -147,18 +163,23 @@ function wakingMessageIds(session) {
  * a real user message newer than the newest checkpoint means new work exists.
  */
 function hasNewRealUserSinceCheckpoint(session) {
-  const wakingIds = wakingMessageIds(session)
-  let lastCheckpoint = -1
-  let lastUser = -1
-  for (const seq of session.surface.nodes) {
+  const state = historyFor(session)
+  const { nodes, replaceGeneration } = session.surface
+  if (state.generation !== replaceGeneration || !state.visible || state.visible.length > nodes.length) {
+    state.generation = replaceGeneration
+    state.visible = { length: 0, lastCheckpoint: -1, lastUser: -1 }
+  }
+  const visible = state.visible
+  for (; visible.length < nodes.length; visible.length++) {
+    const seq = nodes[visible.length]
     const event = session.eventAt(seq)
     if (event?.type !== 'user/message') continue
-    if (isRealUserEvent(event, wakingIds)) lastUser = seq
+    if (isRealUserEvent(event, state.claims)) visible.lastUser = Math.max(visible.lastUser, seq)
     else if (isCompactCheckpointSource(event.data?.source)) {
-      lastCheckpoint = seq
+      visible.lastCheckpoint = Math.max(visible.lastCheckpoint, seq)
     }
   }
-  return lastUser > lastCheckpoint
+  return visible.lastUser > visible.lastCheckpoint
 }
 
 function selectedTokenCount(session, measurement, range) {
@@ -173,7 +194,7 @@ function selectedTokenCount(session, measurement, range) {
 }
 
 export default class ContextLayersCompaction extends CompactionEngine {
-  static inject = ['llm', 'tokenMeter', 'sessions']
+  static inject = ['llm', 'tokenMeter', 'sessions', 'sessionProjections']
 
   static Config = z.object({
     thresholdRatio: z.number(),
@@ -189,8 +210,15 @@ export default class ContextLayersCompaction extends CompactionEngine {
     auto: z.boolean(),
     background: z.boolean(),
     backgroundIdleDelayMs: z.natural(),
+    backgroundTimeoutMs: z.natural(),
     backgroundMinIntervalMs: z.natural(),
     backgroundIncludeSubagents: z.boolean(),
+    backgroundPressureRatio: z.number(),
+    backgroundMinNewTokens: z.natural(),
+    backgroundMinSavingsTokens: z.natural(),
+    backgroundSummaryMaxTokens: z.natural(),
+    restoreWorkspace: z.boolean(),
+    rememberDecisions: z.boolean(),
   })
 
   constructor(ctx, config = {}) {
@@ -200,10 +228,37 @@ export default class ContextLayersCompaction extends CompactionEngine {
     this.overflowAgents = new WeakMap()
     this.assumedWindows = new Set()
     this.backgroundTimers = new Map()
+    this.backgroundJobs = new WeakMap()
     this.lastBackgroundAt = new WeakMap()
     this.backgroundAbort = new AbortController()
     if (this.policy.auto) this.registerAutomaticCompaction()
     if (this.policy.background) this.registerBackgroundCompaction()
+    if (this.policy.restoreWorkspace || this.policy.rememberDecisions) this.registerContinuity()
+  }
+
+  registerContinuity() {
+    const { ctx } = this
+    const ready = ctx.sessionProjections.register(continuityProjection)
+    ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter' || signal.aborted) return decision
+      try {
+        if (!decision.messages.length && !historyFor(agent.session).hasToolContinuation) return decision
+        const projection = await ready
+        ctx.fiber.assertActive()
+        if (signal.aborted) return decision
+        const message = continuityMessage(ctx, agent, projection.stateOf(agent.session), decision, this.policy)
+        return message ? { ...decision, messages: [...decision.messages, message] } : decision
+      } catch (error) {
+        ctx.logger.warn(`context-layers: could not reconstruct workspace context: ${String(error)}`)
+        return decision
+      }
+    }, { prepend: true })
+    this.continuityReady = ready
+  }
+
+  async [Service.init]() {
+    await this.continuityReady
   }
 
   registerAutomaticCompaction() {
@@ -213,12 +268,19 @@ export default class ContextLayersCompaction extends CompactionEngine {
       + `(seqs ${result.shadowedRange.start}-${result.shadowedRange.end}, ~${result.shadowedTokenCount} tokens)`,
     )
 
-    ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    ctx.on('agent/pre-step', async ({ agent, signal, modelSelection, messages }, next) => {
       if (!signal.aborted) {
+        const header = switchHeader(agent.session.requestHeader(), modelSelection)
         try {
-          const result = await this.compactIfNeeded(agent, 'pressure', signal)
+          const result = await this.compactIfNeeded(agent, 'pressure', signal, header, header
+            ? messages.reduce((total, message) => total + ctx.tokenMeter.estimateMessage(message), 0) : 0)
           if (result) log(result, 'step pressure')
         } catch (error) {
+          if (header) {
+            signal.throwIfAborted()
+            throw new LlmError(`Cannot switch to ${header.config.provider}/${header.config.model}: ${String(error)}. The previous request model is preserved.`,
+              'MODEL_SWITCH_COMPACTION_FAILED', { cause: error })
+          }
           ctx.logger.warn(`context-layers step compaction failed: ${error instanceof Error ? error.message : String(error)}; continuing the turn`)
         }
       }
@@ -247,11 +309,6 @@ export default class ContextLayersCompaction extends CompactionEngine {
         result = await this.compactIfNeeded(agent, 'context-overflow', signal)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        if (!signal.aborted && agent.session.surface.replaceGeneration > generation) {
-          ctx.logger.warn(`context-layers overflow compaction failed after durable surface progress: ${message}; retrying from the replacement surface`)
-          this.overflowRetries.set(agent, retries + 1)
-          return { kind: 'retry' }
-        }
         ctx.logger.warn(`context-layers overflow compaction failed: ${message}; preserving the original request error`)
         return next()
       }
@@ -264,11 +321,18 @@ export default class ContextLayersCompaction extends CompactionEngine {
 
   registerBackgroundCompaction() {
     const { ctx } = this
+    // Maintenance can keep the agent idle while a followup is already queued.
+    ctx.on('session/event', (session, event) => {
+      if (event.type === 'agent/inbox/spliced' && event.data.inserted?.length) {
+        this.backgroundJobs.get(session)?.abort()
+      }
+    })
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle') this.scheduleBackground(agent)
       else this.cancelBackground(agent)
     })
     ctx.on('agent/disposed', ({ agent }) => {
+      this.backgroundJobs.get(agent.session)?.abort()
       this.cancelBackground(agent)
       this.lastBackgroundAt.delete(agent)
     })
@@ -318,8 +382,18 @@ export default class ContextLayersCompaction extends CompactionEngine {
       return
     }
 
+    const { session } = agent
+    if (this.backgroundJobs.has(session)) return
+    const job = new AbortController()
+    this.backgroundJobs.set(session, job)
+    const timeout = setTimeout(() => job.abort(new DOMException('background summary timed out', 'TimeoutError')), this.policy.backgroundTimeoutMs)
+    const stopWatching = () => {
+      clearTimeout(timeout)
+      if (this.backgroundJobs.get(session) === job) this.backgroundJobs.delete(session)
+    }
     try {
-      const result = await this.compactNow(agent, this.backgroundAbort.signal, undefined, false)
+      const signal = AbortSignal.any([job.signal, this.backgroundAbort.signal])
+      const result = await this.compactNow(agent, signal, undefined, false, stopWatching)
       if (!result) return
       this.lastBackgroundAt.set(agent, Date.now())
       this.ctx.logger.info(
@@ -329,13 +403,36 @@ export default class ContextLayersCompaction extends CompactionEngine {
     } catch (error) {
       if (this.backgroundAbort.signal.aborted) return
       this.lastBackgroundAt.set(agent, Date.now())
+      if (job.signal.reason?.name === 'AbortError') return
       const message = error instanceof Error ? error.message : String(error)
       this.ctx.logger.warn(`context-layers background compaction failed: ${message}; continuing`)
+    } finally {
+      stopWatching()
     }
   }
 
-  async compactIfNeeded(agent, trigger, signal) {
-    const target = targetFor(agent)
+  async pressureThreshold(target, header, signal, strict = false) {
+    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    signal?.throwIfAborted()
+    const key = `${target.provider}/${target.model}`
+    let contextWindow = info.context?.contextWindow
+    if (contextWindow === undefined) {
+      if (strict) throw new Error(`context-layers: ${key} declares no context window`)
+      contextWindow = this.policy.defaultContextWindow
+      if (!this.assumedWindows.has(key)) {
+        this.assumedWindows.add(key)
+        this.ctx.logger.warn(`context-layers: ${key} declares no contextWindow; assuming ${contextWindow} tokens`)
+      }
+    }
+    const reserved = header?.config.maxTokens ?? info.defaultMaxTokens ?? 0
+    const fits = contextWindow - reserved
+    const headroom = this.policy.headroomTokens === DEFAULTS.headroomTokens && fits <= DEFAULTS.headroomTokens
+      ? Math.floor(Math.max(0, fits) / 10) : this.policy.headroomTokens
+    return compactionThreshold({ contextWindow, ratio: this.policy.thresholdRatio, reserved, headroom })
+  }
+
+  async compactIfNeeded(agent, trigger, signal, switchTo, enteringTokens = 0) {
+    const target = switchTo?.config ?? targetFor(agent)
     if (!target) return null
     if (trigger === 'context-overflow') {
       const pruner = this.ctx.get('toolResultPruner')
@@ -347,54 +444,52 @@ export default class ContextLayersCompaction extends CompactionEngine {
     }
 
     const meter = this.ctx.tokenMeter
-    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
-    const key = `${target.provider}/${target.model}`
-    let contextWindow = info.context?.contextWindow
-    if (contextWindow === undefined) {
-      contextWindow = this.policy.defaultContextWindow
-      if (!this.assumedWindows.has(key)) {
-        this.assumedWindows.add(key)
-        this.ctx.logger.warn(`context-layers: ${key} declares no contextWindow; assuming ${contextWindow} tokens`)
-      }
-    }
-    const reserved = agent.session.requestHeader()?.config.maxTokens ?? info.defaultMaxTokens ?? 0
-    let threshold
-    try {
-      threshold = compactionThreshold({
-        contextWindow,
-        ratio: this.policy.thresholdRatio,
-        reserved,
-        headroom: this.policy.headroomTokens,
-      })
-    } catch (error) {
-      throw new Error(`context-layers: ${key}: ${error instanceof Error ? error.message : String(error)}`)
-    }
-    if (meter.measure(agent.session).totalTokens < threshold) return null
+    const measure = () => meter.measure(agent.session, switchTo)
+    const available = await this.pressureThreshold(target, switchTo ?? agent.session.requestHeader(), signal, Boolean(switchTo))
+    const threshold = available - enteringTokens
+    if (switchTo && threshold <= 0) throw new Error('incoming input exceeds the destination context budget')
+    if (measure().totalTokens < threshold) return null
 
     assertNoActiveCompaction(agent.session, 'layered pressure compaction')
     const pruner = this.ctx.get('toolResultPruner')
     if (typeof pruner?.pruneSession === 'function') pruner.pruneSession(agent.session)
-    if (meter.measure(agent.session).totalTokens < threshold) return null
+    if (measure().totalTokens < threshold) return null
 
     let result = null
-    const primary = this.selectRange(agent.session, meter.measure(agent.session), this.policy.retainTurns)
-    if (primary) {
-      result = await this.compactRange(primary.start, primary.end, agent, signal)
-      if (meter.measure(agent.session).totalTokens < threshold) return result
+    let failed
+    for (let attempt = 0; attempt <= this.policy.maxCompactionRetries; attempt += 1) {
+      signal?.throwIfAborted()
+      const measurement = measure()
+      let range
+      if (!attempt) {
+        range = this.selectRange(agent.session, measurement, this.policy.retainTurns)
+        if (!range) continue
+      } else {
+        let retain = Math.max(1, Math.floor(Math.min(this.fallbackBudget(measurement), switchTo ? threshold / 4 : Infinity) / attempt))
+        if (failed?.error instanceof SummaryBudgetError) {
+          // A normal tail fallback often makes the input larger. Keep the
+          // existing tail plus half of the failed prefix instead.
+          const end = measurement.nodes.findIndex(node => node.seq === failed.range.end)
+          const tail = measurement.nodes.slice(end + 1).reduce((sum, node) => sum + node.tokens, 0)
+          retain = tail + Math.max(1, Math.ceil(selectedTokenCount(agent.session, measurement, failed.range) / 2))
+        }
+        range = this.selectTokenRange(agent.session, measurement, retain)
+        if (!range || (failed && range.end === failed.range.end)) break
+      }
+      try {
+        result = await this.compactRange(range.start, range.end, agent, signal)
+        failed = undefined
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (!(error instanceof SummaryBudgetError || error instanceof SummarySizeError)) throw error
+        failed = { range, error }
+        continue
+      }
+      if (measure().totalTokens < threshold) return result
     }
-    for (let retry = 0; retry < this.policy.maxCompactionRetries; retry += 1) {
-      const measurement = meter.measure(agent.session)
-      const fallback = this.selectTokenRange(
-        agent.session,
-        measurement,
-        Math.max(1, Math.floor(this.fallbackBudget(measurement) / (retry + 1))),
-      )
-      if (!fallback) break
-      result = await this.compactRange(fallback.start, fallback.end, agent, signal)
-      if (meter.measure(agent.session).totalTokens < threshold) return result
-    }
-    if (result && meter.measure(agent.session).totalTokens >= threshold) {
-      throw new Error(`context-layers: compaction still above threshold (${meter.measure(agent.session).totalTokens} >= ${threshold})`)
+    if (failed) throw failed.error
+    if ((result || switchTo) && measure().totalTokens >= threshold) {
+      throw new Error(`context-layers: compaction still above threshold (${measure().totalTokens} >= ${threshold})`)
     }
     return result
   }
@@ -411,7 +506,7 @@ export default class ContextLayersCompaction extends CompactionEngine {
       balancedBefore: seq => toolPairingBalancedBefore(session, seq),
       balancedAfter: seq => toolPairingBalancedAfter(session, seq),
       retainTurns,
-      wakingIds: wakingMessageIds(session),
+      inboxClaims: historyFor(session).claims,
     })
     return selected && { start: selected.start, end: selected.end }
   }
@@ -440,6 +535,30 @@ export default class ContextLayersCompaction extends CompactionEngine {
     )
   }
 
+  async qualifiesForBackground(agent, measurement, range, signal) {
+    const { session } = agent
+    const policy = this.policy
+    const head = session.requestHeader()
+    const target = targetFor(agent)
+    if (!target) return false
+    const first = session.surface.nodes.indexOf(range.start)
+    const last = session.surface.nodes.indexOf(range.end)
+    let fresh = 0
+    for (const node of measurement.nodes.slice(first, last + 1)) {
+      const event = session.eventAt(node.seq)
+      if (!event || event.type === 'system/message') continue
+      if (event.type === 'user/message' && (event.data.source.kind === 'task-card'
+        || event.data.source.kind === 'context-layers-workspace' || isCompactCheckpointSource(event.data.source))) continue
+      fresh += node.tokens
+    }
+    // Reserve room for the entire capped output plus framing; check actual savings before committing.
+    const outputCap = Math.min(policy.maxTokens, policy.backgroundSummaryMaxTokens)
+    if (fresh < policy.backgroundMinNewTokens || fresh - outputCap - 128 < policy.backgroundMinSavingsTokens) return false
+    if (policy.backgroundPressureRatio === 0) return true
+    const threshold = await this.pressureThreshold(target, head, signal)
+    return measurement.totalTokens >= threshold * policy.backgroundPressureRatio
+  }
+
   async compactRange(start, end, agent, signal) {
     return compactSurfaceRegion(
       this.dependencies(),
@@ -455,7 +574,7 @@ export default class ContextLayersCompaction extends CompactionEngine {
     return this.compactRange(start, end, agent, signal)
   }
 
-  compactNow(agent, signal, sourceCommandId, allowTokenFallback = true) {
+  compactNow(agent, signal, sourceCommandId, allowTokenFallback = true, beforeCommit) {
     signal.throwIfAborted()
     try {
       return agent.runMaintenance(async agentSignal => {
@@ -469,14 +588,20 @@ export default class ContextLayersCompaction extends CompactionEngine {
             : null)
           if (!range) return null
           if (selectedTokenCount(agent.session, measurement, range) < MIN_COMPACT_TOKENS) return null
+          if (beforeCommit) {
+            if (!await interruptibleSummary(() => this.qualifiesForBackground(agent, measurement, range, operationSignal), operationSignal)) return null
+            operationSignal.throwIfAborted()
+          }
           return await compactSurfaceRegion(
-            this.dependencies(),
+            this.dependencies(Boolean(beforeCommit)),
             agent,
             range.start,
             range.end,
             {
               owner: null,
               stability: 'selected-span',
+              beforeCommit,
+              ...(beforeCommit ? { minSavingsTokens: this.policy.backgroundMinSavingsTokens } : {}),
               ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
               flush: async () => { await this.ctx.sessions.flush(agent.session) },
             },
@@ -495,10 +620,10 @@ export default class ContextLayersCompaction extends CompactionEngine {
     }
   }
 
-  dependencies() {
+  dependencies(background = false) {
     return {
       meter: this.ctx.tokenMeter,
-      summarize: (messages, agent, signal) => this.summarize(messages, agent, signal),
+      summarize: (messages, agent, signal, seqs) => this.summarize(messages, agent, signal, seqs, background),
       frame: frameLayeredCheckpoint,
       recover: (error, agent, sourceEventSeqs, signal) => this.ctx.waterfall('compaction/summary-error', {
         session: agent.session,
@@ -509,7 +634,10 @@ export default class ContextLayersCompaction extends CompactionEngine {
     }
   }
 
-  async summarize(messages, agent, signal) {
-    return summarizeLayered(this.ctx, agent.session, agent, messages, this.policy, signal)
+  async summarize(messages, agent, signal, seqs, background = false) {
+    const policy = background
+      ? { ...this.policy, maxTokens: Math.min(this.policy.maxTokens, this.policy.backgroundSummaryMaxTokens) }
+      : this.policy
+    return summarizeLayered(this.ctx, agent.session, agent, messages, policy, signal, seqs)
   }
 }

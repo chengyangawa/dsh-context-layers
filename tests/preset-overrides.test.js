@@ -6,8 +6,12 @@ const patch = fs.readFileSync(new URL('../cordis.patch.yml', import.meta.url), '
 
 test('the bundle patch replaces compaction inside every shipped preset', () => {
   const sections = patch.split(/\n(?=- id: preset-)/).slice(1)
-  assert.equal(sections.length, 4)
-  for (const [index, id] of ['standard', 'ptc', 'minimal', 'cordis'].entries()) {
+  assert.equal(sections.length, 5)
+  assert.match(patch, /dsh-web-app 0\.3\.0-rc\.5/)
+  assert.doesNotMatch(patch, /dsh-tool-(executor|office)/)
+  assert.match(patch, /dsh-tool-registry-ptc/)
+  assert.match(patch, /dsh-tool-document/)
+  for (const [index, id] of ['standard', 'chat', 'ptc', 'minimal', 'cordis'].entries()) {
     const section = sections[index]
     assert.match(section, new RegExp(`^- id: preset-${id}$`, 'm'))
     assert.match(section, /^\s*id: .+$/m)

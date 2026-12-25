@@ -3,6 +3,12 @@ import test from 'node:test'
 import { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { summarizeLayered } from '../src/summary.js'
 
+const tokenMeter = {
+  measure: () => ({ nodes: [], totalTokens: 0, surfaceTokens: 0 }),
+  estimateMessage: () => 100,
+}
+const resolveModelInfo = async () => ({ context: { contextWindow: 8192 } })
+
 const response = `<context-checkpoint version="1">
 <context-summary>摘要</context-summary>
 <context-notes>（暂无）</context-notes>
@@ -12,7 +18,9 @@ const response = `<context-checkpoint version="1">
 test('the summary request excludes task-card messages and ends with the checkpoint instruction', async () => {
   let captured
   const ctx = {
+    tokenMeter,
     llm: {
+      resolveModelInfo,
       stream(options) {
         captured = options
         return (async function* () {
@@ -68,7 +76,9 @@ test('the summary request excludes task-card messages and ends with the checkpoi
 
 test('a summary response that does not follow the layered format is rejected', async () => {
   const ctx = {
+    tokenMeter,
     llm: {
+      resolveModelInfo,
       stream() {
         return (async function* () {
           yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -94,7 +104,9 @@ test('a summary response that does not follow the layered format is rejected', a
 
 function finishContext(reason) {
   return {
+    tokenMeter,
     llm: {
+      resolveModelInfo,
       stream() {
         return (async function* () {
           yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -106,6 +118,35 @@ function finishContext(reason) {
     },
   }
 }
+
+test('summary budget uses the selected route, tool overhead and selected nodes only', async () => {
+  const ctx = finishContext({ kind: 'stop' })
+  const session = finishSession()
+  const tools = [{ name: 'test' }]
+  session.requestHeader = () => ({ tools, config: { provider: 'main', model: 'large' } })
+  let contextWindow = 1000
+  ctx.llm.resolveModelInfo = async (provider, model) => {
+    assert.deepEqual([provider, model], ['other', 'small'])
+    return { context: { contextWindow }, defaultMaxTokens: 600 }
+  }
+  ctx.tokenMeter = { ...tokenMeter, measure: (_, header) => {
+    assert.deepEqual(header, { config: { provider: 'other', model: 'small' }, tools })
+    return { totalTokens: 2050, surfaceTokens: 2000, nodes: [{ seq: 1, tokens: 400 }, { seq: 2, tokens: 1600 }] }
+  } }
+  const stream = ctx.llm.stream
+  const caps = []
+  ctx.llm.stream = request => { caps.push(request.maxTokens); return stream() }
+  const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] })
+  const run = () => summarizeLayered(ctx, session, {}, [message], {
+    maxTokens: 65_536, summarizationProvider: 'other', summarizationModel: 'small',
+  }, undefined, [1])
+  assert.equal((await run()).maxTokens, 450)
+  contextWindow = 2000
+  assert.equal((await run()).maxTokens, 600)
+  contextWindow = 500
+  await assert.rejects(run(), /insufficient summary budget/)
+  assert.deepEqual(caps, [450, 600])
+})
 
 function finishSession() {
   return {

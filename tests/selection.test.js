@@ -60,9 +60,10 @@ test('one human turn plus goal turns keeps the last two real turns', () => {
     9: ev('assistant/message'),
   }
   for (const seq of [3, 5, 7]) events[seq].data.id = `goal-${seq}`
-  const wakingIds = new Set(['goal-3', 'goal-5', 'goal-7'])
+  events[1].data.id = 'legacy-user'
+  const inboxClaims = new Map(['goal-3', 'goal-5', 'goal-7'].map(id => [id, 'next-turn']))
   assert.deepEqual(
-    selectSurfaceRange(input(nodes, events, { wakingIds })),
+    selectSurfaceRange(input(nodes, events, { inboxClaims })),
     { start: 1, end: 4, startIdx: 1, endIdx: 4 },
   )
 })
@@ -81,9 +82,13 @@ test('a schedule notice that did not wake a turn does not consume retention', ()
   events[3].data.id = 'u2'
   events[5].data.id = 'notice'
   events[7].data.id = 'u3'
-  const wakingIds = new Set(['u1', 'u2', 'u3'])
+  const inboxClaims = new Map([['u1', 'next-turn'], ['u2', 'next-turn'], ['notice', 'next-step'], ['u3', 'next-turn']])
   assert.deepEqual(
-    selectSurfaceRange(input(nodes, events, { wakingIds })),
+    selectSurfaceRange(input(nodes, events, { wakingIds: new Set(['u1', 'u2', 'u3']) })),
+    { start: 1, end: 2, startIdx: 1, endIdx: 2 },
+  )
+  assert.deepEqual(
+    selectSurfaceRange(input(nodes, events, { inboxClaims })),
     { start: 1, end: 2, startIdx: 1, endIdx: 2 },
   )
 })

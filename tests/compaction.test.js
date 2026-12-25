@@ -156,6 +156,34 @@ test('automatic pressure compaction runs before the next step and preserves rece
   assert.equal(errors.length, 0)
 })
 
+for (const [code, expected] of [['CONTEXT_WINDOW_EXCEEDED', 2], ['ABORTED', 1], ['AUTH_FAILED', 1]]) {
+  test(`pressure fallback is bounded and selective: ${code}`, async t => {
+    const inputs = []
+    const { ctx, errors } = await hostFixture(t, async function* (request) {
+      if (request.purpose !== 'compaction') return yield* textResponse('reply '.repeat(100))
+      inputs.push(request.messages)
+      yield { type: 'finish', reason: { kind: code === 'ABORTED' ? 'aborted' : 'error', failure: { code, message: 'simulated' } } }
+    })
+    const { agent } = await ctx.agents.create({
+      sessionId: SessionId(`fallback-${code}`), meta: { agentPreset: 'test' },
+      agentOptions: { provider: 'test', model: 'test' },
+    })
+    for (let i = 0; i < 6; i++) {
+      agent.followup(user(`turn ${i} ` + 'history '.repeat(200)))
+      await agent.whenIdle()
+    }
+    await ctx.plugin(ContextLayersCompaction, {
+      background: false, thresholdRatio: 0.0001, maxCompactionRetries: 1,
+    }).await()
+    agent.followup(user('latest'))
+    await agent.whenIdle()
+    assert.equal(inputs.length, expected)
+    if (expected > 1) assert.ok(inputs[1].length < inputs[0].length)
+    assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'compaction/summary').length, 0)
+    assert.equal(errors.length, 0)
+  })
+}
+
 test('provider-confirmed context overflow compacts and retries once', async t => {
   let summaryCount = 0
   let failNextConversation = false
@@ -206,6 +234,47 @@ test('provider-confirmed context overflow compacts and retries once', async t =>
   assert.match(text, /recovered reply/)
   assert.doesNotMatch(text, /overflow first/)
   assert.equal(errors.length, 0)
+})
+
+test('switch to a smaller window compacts on the last successful model', async t => {
+  const requests = []
+  const { ctx, errors } = await hostFixture(t, async function* (request) {
+    requests.push(request)
+    yield* textResponse(request.purpose === 'compaction' ? checkpoint : 'ok')
+  }, { windows: { big: 1_048_576, small: 6500 }, defaultMaxTokens: 512 })
+  await ctx.plugin(ContextLayersCompaction, { background: false, maxTokens: 512 }).await()
+  const { agent } = await ctx.agents.create({ sessionId: SessionId('small-switch'), agentOptions: { provider: 'test', model: 'big' } })
+  for (const body of ['old ' + 'details '.repeat(4000), 'keep1', 'keep2']) {
+    agent.followup(user(body))
+    await agent.whenIdle()
+  }
+  agent.model.select({ provider: 'test', model: 'small' })
+  agent.followup(user('incoming-switch'))
+  await agent.whenIdle()
+  assert.deepEqual(requests.slice(-2).map(request => [request.purpose, request.model]), [['compaction', 'big'], [requests.at(-1).purpose, 'small']])
+  assert.match(JSON.stringify(requests.at(-1).messages), /incoming-switch/)
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /old details/)
+  assert.equal(errors.length, 0)
+})
+
+test('an oversized queued input is not sent to a smaller model and is retained', async t => {
+  const requests = []
+  const { ctx } = await hostFixture(t, async function* (request) {
+    requests.push(request)
+    yield* textResponse('ok')
+  }, { windows: { big: 1_048_576, small: 4000 }, defaultMaxTokens: 512 })
+  await ctx.plugin(ContextLayersCompaction, { background: false }).await()
+  const { agent } = await ctx.agents.create({ sessionId: SessionId('bad-switch'), agentOptions: { provider: 'test', model: 'big' } })
+  agent.followup(user('first'))
+  await agent.whenIdle()
+  agent.model.select({ provider: 'test', model: 'small' })
+  const tooLarge = user('incoming ' + 'detail '.repeat(4000))
+  agent.followup(tooLarge)
+  await agent.whenIdle()
+  assert.equal(requests.length, 1)
+  assert.equal(agent.session.requestHeader().config.model, 'big')
+  assert.equal(agent.inbox.nextTurn[0]?.id, tooLarge.id)
+  assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'turn/end').at(-1).data.reason.error.code, 'MODEL_SWITCH_COMPACTION_FAILED')
 })
 
 test('manual compaction treats a tiny token-fallback range as no compactable history', async t => {

@@ -2,17 +2,19 @@
  * Surface-range selection for layered compaction.
  *
  * The whole selected range is replaced by one checkpoint, while recent real
- * user turns stay verbatim. Only source.kind === "user" counts as a user turn;
- * plugin-injected memory, time context, checkpoints, and task cards do not
- * consume the retention budget.
+ * user turns stay verbatim. Count turn openers, not steering during a turn.
  */
 
-export function isRealUserEvent(event, wakingIds) {
+export function isRealUserEvent(event, inboxClaims, wakingIds) {
   if (event?.type !== 'user/message') return false
+  const claim = inboxClaims?.get(event.data?.id)
+  if (claim !== undefined) return claim === 'next-turn'
+  // Older logs and direct appends may not record an inbox claim.
   const kind = event.data?.source?.kind
   if (kind === 'user') return true
-  if (wakingIds === undefined) return kind === 'goal' || kind === 'schedule'
-  return wakingIds.has(event.data?.id) === true
+  // selectSurfaceRange is public; older callers provide only next-turn IDs.
+  if (wakingIds !== undefined) return wakingIds.has(event.data?.id)
+  return inboxClaims === undefined && (kind === 'goal' || kind === 'schedule')
 }
 
 /**
@@ -22,10 +24,11 @@ export function isRealUserEvent(event, wakingIds) {
  * @param {(seq: *) => boolean} input.balancedBefore
  * @param {(seq: *) => boolean} input.balancedAfter
  * @param {number} input.retainTurns number of latest real user turns to keep
- * @param {ReadonlySet<string>} [input.wakingIds] message ids that opened a turn
+ * @param {ReadonlyMap<string, 'next-turn' | 'next-step'>} [input.inboxClaims] effective delivery by message id
+ * @param {ReadonlySet<string>} [input.wakingIds] legacy turn opener IDs
  */
 export function selectSurfaceRange(input) {
-  const { nodes, eventAt, balancedBefore, balancedAfter, retainTurns, wakingIds } = input
+  const { nodes, eventAt, balancedBefore, balancedAfter, retainTurns, inboxClaims } = input
   if (!nodes.length) return null
   const firstEvent = eventAt(nodes[0])
   if (!firstEvent) return null
@@ -34,7 +37,7 @@ export function selectSurfaceRange(input) {
 
   const userIndices = []
   for (let index = firstIdx; index < nodes.length; index += 1) {
-    if (isRealUserEvent(eventAt(nodes[index]), wakingIds)) userIndices.push(index)
+    if (isRealUserEvent(eventAt(nodes[index]), inboxClaims, input.wakingIds)) userIndices.push(index)
   }
 
   const keep = Number.isFinite(retainTurns) ? Math.max(0, Math.floor(retainTurns)) : 0

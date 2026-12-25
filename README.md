@@ -4,12 +4,12 @@
 
 - **summary**：被移除的历史中发生了什么
 - **notes**：需要长期保留的事实、决定、路径、错误、未决问题
-- **task**：当前目标、进度、下一步、完成标准与边界
+- **task**：截至被压缩历史末尾的交接说明，不是当前任务或授权
 - **recent**：最近 `retainTurns` 个真实用户轮次原样保留在对话中
 
 检查点是通过 DSH 压缩接口生成的普通用户消息。会话日志仍然保留所有原始事件。
 
-安装插件包后，分层压缩会自动应用到四个内置预设（`standard`、`ptc`、`minimal`、`cordis`），不需要另选预设。适用于 DSH `0.2.2-rc.5`。
+适配 DSH `0.3.0-rc.5`。安装后应用到五个内置预设（`standard`、`chat`、`ptc`、`minimal`、`cordis`）的新 Agent；不覆盖已经运行的 Agent。
 
 ## 分层布局
 
@@ -21,22 +21,39 @@
                         <context-task>...</context-task>
                       </context-checkpoint>
 [最后 N 个完整用户轮次]
-[当前轮次的任务卡（安装配套插件时）]
-[当前用户轮次]
+[最新输入 + 可选任务卡与工作现场快照]
 ```
 
-`retainTurns` 统计真正开启新轮次的用户侧消息：直接输入（`source.kind === "user"`），以及从 `next-turn` 队列开启轮次的 goal 继续轮次和 schedule 提醒。通过 `next-step` 注入的运行时上下文、技能目录、时间上下文、任务卡和 schedule 变更通知不占用保留额度。
+`retainTurns` 统计开启轮次的用户侧消息，包括从 `next-turn` 领取的直接输入、goal 继续轮次和 schedule 提醒。轮内追加指令、运行时上下文、任务卡和 schedule 变更通知不另外占用保留额度。如果直接输入通过 `next-step` 唤醒空闲 Agent 且没有 `next-turn` 消息，该轮仍计一次。日志没有对应的队列领取记录时，才按 `source.kind === "user"` 识别直接输入。
 
 ## 功能
 
 - 上下文压力达到阈值时，压缩旧历史并保留最近用户轮次原文。
-- 每个真实用户轮次结束、Agent 空闲后，在后台把最近 `retainTurns` 轮之前的新增历史压成检查点；默认开启，按空闲等待和最小间隔限频。
+- Agent 空闲后检查后台整理收益；短会话、新增旧历史不足或估算净节省过小不调用模型。
 - 需要保留的最近轮次本身过大时，改用有 token 上限的近期尾部。
 - 模型返回 context-overflow 时，用同样格式压缩并让 Agent 循环重试。
 - 手动 `/compact` 使用同样的分层格式。
 - 上一份分层检查点，或切换到本插件之前由内置压缩生成的 `<compacted-summary>` 旧检查点，都会重新传给摘要模型，并合并成新的分层检查点。
-- 任务卡消息（`source.kind === "task-card"`）不参与摘要，当前轮的任务卡不会变成长期历史。
+- 切换模型前按目标窗口和已领取的输入预检。需要压缩时，默认用最后成功回答的模型生成摘要；无法适配时中止切换前的请求，不消费已领取输入。
+- 任务卡和工作现场快照不参与摘要。
 - 摘要格式错误或缺失时会拒绝提交，原上下文保持不变。
+
+## 压缩后接着工作
+
+下一次有真实工作时，从日志恢复被压掉的最近文件引用（至多五个）和可识别的验证结果（至多三个），并在作业服务可用时附上本会话仍运行或正在停止的作业编号。只提供引用和历史结果，不重读文件、不重跑命令、不承诺结果仍有效，也不会凭历史宣布某作业正在运行。只有已记录的原生文件工具结果和支持的简单 Shell 验证命令才会被识别；不能从任意工具或脚本推断文件变更。
+
+### 独立记录约束与决策
+
+在直接用户消息中，用独立一行登记；下例去掉代码围栏后发送。`key` 以小写英文字母开头，最多 32 位，后续可用小写字母、数字、下划线或连字符；最多 16 条，每条值最多 180 字符。用同一个键覆盖，用 `forget` 撤销。
+
+```text
+@context constraint no-publish: 不发布，不推送
+@context decision retention: 保留最近两个真实用户轮次
+@context decision retention: 改为保留最近三个轮次
+@context forget retention
+```
+
+记录带原用户消息 ID（旧日志可用事件序号），从会话日志重建，不靠模型反复摘要。不自动提取普通对话里的约束；引用、围栏代码示例、工具输出和摘要不登记。它是模型可见的会话背景，并非授权策略。撤销会更新当前列表，不会删除原始日志或其他历史消息。切换会话工作区时清空该列表及文件/验证快照，不跨独立会话共享。
 
 ## 配置
 
@@ -64,6 +81,12 @@
         backgroundIdleDelayMs: 30000
         backgroundMinIntervalMs: 300000
         backgroundIncludeSubagents: false
+        backgroundPressureRatio: 0.5
+        backgroundMinNewTokens: 4096
+        backgroundMinSavingsTokens: 2048
+        backgroundSummaryMaxTokens: 2048
+        restoreWorkspace: true
+        rememberDecisions: true
         # summarizationProvider: deepseek-account
         # summarizationModel: deepseek-flash
     - id: command-compact
@@ -84,21 +107,32 @@
 | `thresholdRatio` | `0.8` | 达到模型上下文窗口的该比例时开始压缩 |
 | `retainTurns` | `2` | 原样保留最近 N 个真实用户轮次 |
 | `fallbackRetainTokens` | `8192` | 近期尾部回退的 token 预算；同时不超过实测上下文的 25% |
-| `maxTokens` | `65536` | 摘要模型回复的最大 token 数；与内置压缩的默认预算一致，避免摘要和推理被截断 |
+| `maxTokens` | `65536` | 摘要输出上限，还会按摘要模型的默认输出额度和窗口余量下调 |
 | `headroomTokens` | `65536` | 压力阈值保留的额外安全余量；与内置压缩的默认值一致 |
 | `defaultContextWindow` | `1048576` | 适配器没有声明上下文窗口时使用的值 |
 | `maxCompactionRetries` | `1` | 按轮次保留压缩后，额外进行近期尾部压缩的次数 |
 | `maxOverflowRetries` | `1` | 模型确认上下文溢出后的重试次数 |
 | `background` | `true` | 注册空闲后台整理；设置为 `false` 可关闭 |
 | `backgroundIdleDelayMs` | `30000` | 轮次结束进入空闲后，等待多久再开始后台整理 |
+| `backgroundTimeoutMs` | `120000` | 后台摘要提交前的超时（毫秒），不影响手动压缩或自动压力压缩 |
 | `backgroundMinIntervalMs` | `300000` | 同一个 Agent 两次后台整理之间的最小间隔 |
 | `backgroundIncludeSubagents` | `false` | 是否也为 `origin: "subagent"` 的会话运行后台整理 |
+| `backgroundPressureRatio` | `0.5` | 至少达到正常压力阈值的此比例才启动后台摘要；`0` 跳过该项门槛 |
+| `backgroundMinNewTokens` | `4096` | 选中范围内新增可压缩内容门槛，不计旧检查点和生成的上下文卡 |
+| `backgroundMinSavingsTokens` | `2048` | 预估以及提交前验证的最低节省量 |
+| `backgroundSummaryMaxTokens` | `2048` | 仅后台摘要使用的附加输出上限 |
+| `restoreWorkspace` | `true` | 压缩后恢复工作引用，不额外调用模型 |
+| `rememberDecisions` | `true` | 从人类显式的 `@context` 指令维护会话记录 |
 
-`summarizationProvider` 和 `summarizationModel` 必须同时设置。它们默认使用当前会话实际路由的模型，然后使用 Agent 配置的模型。
+`summarizationProvider` 和 `summarizationModel` 必须同时设置。未设置时依次使用最后成功回答的模型、最新请求路由和 Agent 配置的模型。
 
-压力阈值是 `min(contextWindow * thresholdRatio, contextWindow - reserved - headroomTokens)`。默认 `headroomTokens` 为 65536，与内置 compaction-basic 一致。如果小窗口模型的 `contextWindow - reserved` 不大于 headroom，会没有压力预算；这时应调低 `headroomTokens`，或确认适配器已声明正确的 `contextWindow`。1M 窗口且预留 8K 时，阈值是 838,860；128K 窗口、预留 8K 时是 57,344。
+压力阈值是 `min(contextWindow * thresholdRatio, contextWindow - reserved - headroomTokens)`。默认 `headroomTokens` 为 65536；窗口扣除回复预算后不足以容纳这个默认余量时，余量改为剩余空间的 10%。1M 窗口且预留 8K 时，阈值是 838,860；128K 窗口、预留 8K 时是 57,344。
 
-后台整理只在 Agent 真正空闲、且最近一份检查点之后出现了新的真实用户消息时运行。它只按 `retainTurns` 选择检查点之前的旧历史，不会为了凑够 token 而吃掉最近保留的轮次。新的用户轮次会取消尚未触发的空闲定时器；如果摘要请求已经开始，新输入会等待这次后台 maintenance 结束。待压缩范围少于 256 个 token 时会直接跳过，避免为了极短片段调用摘要模型却生成更大的检查点；这时 `/compact` 会返回 `No compactable history yet.`。
+后台整理只在 Agent 真正空闲、且最近一份检查点之后出现了新的真实用户消息时运行。它只按 `retainTurns` 选择旧历史，不会为了凑够 token 而吃掉最近保留的轮次。新输入入队或超时会取消尚未提交的后台摘要，迟到的结果不会写入。已开始的提交和持久化仍会完成。手动 `/compact` 不受后台取消机制影响。待压缩范围少于 256 个 token 时会直接跳过，这时 `/compact` 会返回 `No compactable history yet.`。
+
+后台估算先扣除摘要输出上限和 128 token 的检查点开销，再判断是否值得调用。提交前再次检查实际估算节省量。它是保守的 token 估算，不是缓存命中率或账单预测。
+
+摘要请求按目标模型估算系统消息、工具、所选历史和整理指令的成本。若剩余额度不足 `min(256, maxTokens)`，不发起该请求。估算并非服务商的精确计数。自动压力压缩遇到预算不足、模型报告超窗或输出截断时，会尝试更短且不拆分工具调用的前缀；摘要不够小时可按 token 重新选区。额外尝试受 `maxCompactionRetries` 限制，取消、内容变化和提交失败不触发该回退。
 
 ## 安装到 DSH
 
@@ -107,22 +141,23 @@
 安装后，它会替换所有内置预设中的原压缩后端：
 
 - `standard`
+- `chat`
 - `ptc`
 - `minimal`
 - `cordis`
 
 ### 自动生效方式
 
-DSH Desktop 和 Web 把压缩放在每个 Agent 预设隔离的 `compaction` 分组里，不存在一个能服务预设隔离服务的根级开关。因此这个插件包会覆盖四个内置的 `@deepseek-ai/dsh-agent-preset` 声明，把每个预设分组中的 `@deepseek-ai/dsh-compaction-basic` 替换为 `dsh-context-layers`。不会新增单独的预设，也不需要手动编辑预设。
+DSH Desktop 和 Web 把压缩放在每个 Agent 预设隔离的 `compaction` 分组里。此包覆盖上述五个内置预设，把各自的 `@deepseek-ai/dsh-compaction-basic` 换为 `dsh-context-layers`，保留新版其他工具与服务。不新增预设。
 
 根级的 `context-layers` 行仍然以 `disabled` 插入。它只适用于没有预设的 profile：在这种情况下启用 `context-layers`，同时禁用根级的 `@deepseek-ai/dsh-compaction-basic`，绝不能同时运行两个引擎。
 
 ### 生效范围和限制
 
-- 只对使用这四个内置预设的新会话生效。已有会话保持启动时的预设版本。安装后请打开新会话；如果宿主提示需要新的模块版本，请重启 DSH。
+- 只对使用这些内置预设的新 Agent 生效；验证时请打开新会话。如果插件管理器提示待重载，先按提示完成重载。
 - 用户创建或覆盖的自定义预设不会被自动发现或修改。要启用，需要在它们的 `compaction` 分组中用 `dsh-context-layers` 替换 `compaction-basic`。
 - profile 自己的 `cordis.patch.yml` 中的预设覆盖（例如 Web 预设编辑器保存的）会在插件包之后应用，优先级更高。如果你保留这样的覆盖，请把 `dsh-context-layers` 合并进去。
-- 预设覆盖会替换完整的 `config.plugins` 列表。因为 DSH 不会合并子行，生成的覆盖文件会重述内置预设的完整列表。这些覆盖绑定于 DSH `0.2.2-rc.5` 的内置预设。
+- 预设覆盖会替换完整的 `config.plugins` 列表，随 DSH 版本变化需重新生成和验证。当前从 `0.3.0-rc.5` 生成。
 - 卸载插件包后，下次加载会恢复内置预设。
 
 ### DSH 升级后更新
@@ -137,27 +172,27 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/generate-preset-overrides.
 
 ## 检查点约定
 
-其他插件可以读取最近一次检查点的 `<context-task>` 部分。配套的任务卡插件会读取这一节并生成当前轮次的任务卡。标签格式由 `<context-checkpoint>` 上的 `version` 属性标识。
+兼容读取旧 `<context-task>`，但只当成历史交接。配套任务卡基于当前输入和此后写入的待办生成，不读取旧 task 作为当前任务。标签格式由 `<context-checkpoint>` 上的 `version` 属性标识。
 
 原始 DSH 会话事件仍然是事实来源；这个插件不新增会话事件类型。
 
 ## 已知限制
 
-- 用户轮次判定依赖会话日志里的 `next-turn` 入队记录：`source.kind === "user"` 的直接输入，以及真正从 `next-turn` 入队并开启轮次的 goal/schedule 等消息会计入；仅通过 `next-step` 注入的消息不会计入。如果某个通道绕过了标准入队记录，它的轮次可能无法被识别。
+- 用户轮次判定依赖会话日志里的队列领取记录。绕过标准队列的消息只能按来源识别，可能无法区分开启新轮和轮内追加。
 - 摘要指令目前使用中文，非中文会话的检查点也会被要求用中文书写；XML 标签和空节占位符是跨插件契约的一部分。
 - 如果单个轮次本身就超过上下文窗口，保留整个轮次无法让它装下。token 尾部回退会处理这种情况，但可能会在工具调用安全的边界处切分该轮。
-- 不支持在模型切换时触发压力压缩。
 - 不做跨会话记忆。长期事实请通过 DSH 指令、技能或单独的记忆插件保存。
-- 摘要请求是一次额外的模型调用。后台整理会按轮次空闲后主动发起摘要，默认最多每 5 分钟一次；接受不了额外调用时请设置 `background: false` 或调大 `backgroundMinIntervalMs`。
+- 摘要会额外调用模型，不足收益时不会主动发起；不希望自动发起后台摘要时设置 `background: false`。
 - 如果模型无法生成合法的分层检查点，压缩会失败，不会提交格式错误的检查点。
 
 ## 开发
 
 ```sh
-pnpm install
+pnpm install --frozen-lockfile
+pnpm check
 pnpm test
 ```
 
-测试覆盖分层解析、按用户轮次、next-turn 与 next-step 注入的区分、goal/schedule 轮次、按 token 的选择、headroom 压力阈值、手动压缩、过短范围的跳过、自动压力压缩、空闲后台整理及其限频、上一份检查点合并、模型确认的上下文溢出恢复、摘要事件的 llmStreamCall 标记，以及针对四个内置预设生成的覆盖文件。
+离线测试覆盖分层解析、会话事件、切换模型、后台收益门槛与取消、压缩后恢复、独立记录更正撤销和五个内置预设覆盖，使用模拟模型，不产生真实 API 调用。
 
 `src/region.js` 中的持久化事务遵循 `@deepseek-ai/dsh-compaction-basic` 的 DSH 压缩约定（MIT）。

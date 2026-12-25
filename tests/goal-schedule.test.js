@@ -114,6 +114,74 @@ test('one human prompt followed by goal rounds still keeps the last two real tur
   assert.equal(errors.length, 0)
 })
 
+test('a user steering message stays in its turn and does not consume retention', async t => {
+  let agent
+  let conversationCalls = 0
+  const summaries = []
+  const { ctx, errors } = await hostFixture(t, async function* (request) {
+    if (request.purpose === 'compaction') {
+      summaries.push(request)
+      yield* textResponse(checkpoint)
+      return
+    }
+    if (++conversationCalls === 2) agent.steer(user('steering within turn two'))
+    yield* textResponse(reply)
+  })
+  await ctx.plugin(ContextLayersCompaction, { auto: false, background: false }).await()
+  const handle = await ctx.agents.create({
+    sessionId: SessionId('layered-user-steering'),
+    meta: { agentPreset: 'test' },
+    agentOptions: { provider: 'test', model: 'test' },
+  })
+  agent = handle.agent
+
+  for (const text of ['turn one', 'turn two']) {
+    agent.followup(user(`${text} ${filler}`))
+    await agent.whenIdle()
+  }
+  const session = agent.session
+  assert.equal(session.snapshotEvents().filter(event => event.type === 'turn/start').length, 2)
+  assert.match(JSON.stringify(session.deriveMessages()), /steering within turn two/)
+
+  // Disable token fallback, as idle background compaction does.
+  const compact = () => ctx.compaction.compactNow(agent, new AbortController().signal, undefined, false)
+  assert.equal(await compact(), null)
+  assert.equal(summaries.length, 0)
+
+  agent.followup(user(`turn three ${filler}`))
+  await agent.whenIdle()
+  assert.ok(await compact())
+  assert.equal(summaries.length, 1)
+  const input = JSON.stringify(summaries[0].messages)
+  assert.match(input, /turn one/)
+  assert.doesNotMatch(input, /turn two|turn three/)
+  assert.match(JSON.stringify(session.deriveMessages()), /steering within turn two/)
+  assert.equal(errors.length, 0)
+})
+
+test('steering an idle agent can still open a retained user turn', async t => {
+  const { ctx, errors } = await hostFixture(t, () => textResponse(reply))
+  await ctx.plugin(ContextLayersCompaction, { auto: false, background: false }).await()
+  const { agent } = await ctx.agents.create({
+    sessionId: SessionId('layered-idle-steering'),
+    meta: { agentPreset: 'test' },
+    agentOptions: { provider: 'test', model: 'test' },
+  })
+  agent.followup(user(`turn one ${filler}`))
+  await agent.whenIdle()
+  for (const text of ['turn two', 'turn three']) {
+    agent.steer(user(`${text} ${filler}`))
+    await agent.whenIdle()
+  }
+  const session = agent.session
+  assert.equal(session.snapshotEvents().filter(event => event.type === 'turn/start').length, 3)
+  const range = ctx.compaction.selectRange(session, ctx.tokenMeter.measure(session), 2)
+  const messages = session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.source?.kind === 'user')
+  assert.equal(range?.start, messages[0].seq)
+  assert.equal(range?.end, session.surface.nodes[session.surface.nodes.indexOf(messages[1].seq) - 1])
+  assert.equal(errors.length, 0)
+})
+
 test('a schedule notice injected into a turn does not consume retention', async t => {
   const { ctx, errors } = await hostFixture(t, async function* () {
     yield* textResponse(reply)
