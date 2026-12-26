@@ -18,6 +18,7 @@ import {
 import { isRealUserEvent, selectSurfaceRange, selectTokenSurfaceRange } from './selection.js'
 import { SummaryBudgetError, SummarySizeError, summarizeLayered } from './summary.js'
 import { continuityMessage, continuityProjection } from './continuity.js'
+import { POLICY_DOMAIN, POLICY_SERVICE } from './policy.js'
 
 // The layered checkpoint framing and three sections already cost roughly a
 // hundred tokens. Below this, a summary cannot reliably be smaller than the
@@ -193,6 +194,19 @@ function selectedTokenCount(session, measurement, range) {
   return total
 }
 
+export function softPressure(session, measurement, pendingTokens, budget) {
+  if (budget === undefined) return false
+  let dialogue = measurement.surfaceTokens + pendingTokens
+  if (dialogue < budget) return false
+  // Compare route-priced surface nodes, not the anchored full request total.
+  for (const node of measurement.nodes) {
+    if (session.eventAt(node.seq)?.type !== 'system/message') continue
+    dialogue -= node.tokens
+    if (dialogue < budget) return false
+  }
+  return true
+}
+
 export default class ContextLayersCompaction extends CompactionEngine {
   static inject = ['llm', 'tokenMeter', 'sessions', 'sessionProjections']
 
@@ -228,12 +242,23 @@ export default class ContextLayersCompaction extends CompactionEngine {
     this.overflowAgents = new WeakMap()
     this.assumedWindows = new Set()
     this.backgroundTimers = new Map()
-    this.backgroundJobs = new WeakMap()
+    this.backgroundJobs = new Map()
     this.lastBackgroundAt = new WeakMap()
     this.backgroundAbort = new AbortController()
+    ctx.on('agent/created', ({ agent }) => { this.runtimePolicy(agent.session) })
     if (this.policy.auto) this.registerAutomaticCompaction()
     if (this.policy.background) this.registerBackgroundCompaction()
     if (this.policy.restoreWorkspace || this.policy.rememberDecisions) this.registerContinuity()
+  }
+
+  runtimePolicy(session) {
+    const store = this.ctx.get(POLICY_SERVICE)
+    store?.markActive(session)
+    return store?.effective(session)
+  }
+
+  backgroundEnabled(session) {
+    return this.policy.background && this.runtimePolicy(session)?.background !== false
   }
 
   registerContinuity() {
@@ -247,6 +272,7 @@ export default class ContextLayersCompaction extends CompactionEngine {
         const projection = await ready
         ctx.fiber.assertActive()
         if (signal.aborted) return decision
+        if (this.runtimePolicy(agent.session)?.memoryScope === 'temporary') return decision
         const message = continuityMessage(ctx, agent, projection.stateOf(agent.session), decision, this.policy)
         return message ? { ...decision, messages: [...decision.messages, message] } : decision
       } catch (error) {
@@ -272,8 +298,13 @@ export default class ContextLayersCompaction extends CompactionEngine {
       if (!signal.aborted) {
         const header = switchHeader(agent.session.requestHeader(), modelSelection)
         try {
-          const result = await this.compactIfNeeded(agent, 'pressure', signal, header, header
-            ? messages.reduce((total, message) => total + ctx.tokenMeter.estimateMessage(message), 0) : 0)
+          let pending = 0, pendingSystem = 0
+          for (const message of messages) {
+            const tokens = ctx.tokenMeter.estimateMessage(message)
+            pending += tokens
+            if (message.role === 'system') pendingSystem += tokens
+          }
+          const result = await this.compactIfNeeded(agent, 'pressure', signal, header, pending, pending - pendingSystem)
           if (result) log(result, 'step pressure')
         } catch (error) {
           if (header) {
@@ -327,6 +358,17 @@ export default class ContextLayersCompaction extends CompactionEngine {
         this.backgroundJobs.get(session)?.abort()
       }
     })
+    ctx.on('domain/changed', change => {
+      if (change.domain !== POLICY_DOMAIN) return
+      const store = ctx.get(POLICY_SERVICE)
+      if (!store) return
+      for (const agent of this.backgroundTimers.keys()) {
+        if (this.policyChangeAffects(store, agent.session, change)) this.cancelBackground(agent)
+      }
+      for (const [session, job] of this.backgroundJobs) {
+        if (this.policyChangeAffects(store, session, change)) job.abort()
+      }
+    })
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle') this.scheduleBackground(agent)
       else this.cancelBackground(agent)
@@ -342,8 +384,14 @@ export default class ContextLayersCompaction extends CompactionEngine {
     }, 'dsh-context-layers background compaction')
   }
 
+  policyChangeAffects(store, session, change) {
+    return change.table === 'sessions' ? change.key === session.id
+      : change.table === 'workspaces' && change.key === store.workspaceId(session)
+  }
+
   scheduleBackground(agent) {
     if (this.backgroundAbort.signal.aborted) return
+    if (!this.backgroundEnabled(agent.session)) return
     if (!this.policy.backgroundIncludeSubagents && isSubagentSession(agent.session)) return
     if (!hasNewRealUserSinceCheckpoint(agent.session)) return
 
@@ -372,6 +420,7 @@ export default class ContextLayersCompaction extends CompactionEngine {
 
   async runBackground(agent) {
     if (this.backgroundAbort.signal.aborted) return
+    if (!this.backgroundEnabled(agent.session)) return
     if (!this.policy.backgroundIncludeSubagents && isSubagentSession(agent.session)) return
     if (agent.status !== 'idle') return
     if (!hasNewRealUserSinceCheckpoint(agent.session)) return
@@ -431,29 +480,51 @@ export default class ContextLayersCompaction extends CompactionEngine {
     return compactionThreshold({ contextWindow, ratio: this.policy.thresholdRatio, reserved, headroom })
   }
 
-  async compactIfNeeded(agent, trigger, signal, switchTo, enteringTokens = 0) {
+  async compactIfNeeded(agent, trigger, signal, switchTo, enteringTokens = 0, enteringDialogueTokens = enteringTokens) {
     const target = switchTo?.config ?? targetFor(agent)
     if (!target) return null
     if (trigger === 'context-overflow') {
       const pruner = this.ctx.get('toolResultPruner')
       if (typeof pruner?.pruneSession === 'function') pruner.pruneSession(agent.session)
       const measurement = this.ctx.tokenMeter.measure(agent.session)
-      const range = this.selectTokenRange(agent.session, measurement, this.fallbackBudget(measurement))
+      const range = this.selectTokenRange(agent.session, measurement, this.fallbackBudget(measurement, this.runtimePolicy(agent.session)))
       if (!range) return null
       return this.compactRange(range.start, range.end, agent, signal)
     }
 
     const meter = this.ctx.tokenMeter
     const measure = () => meter.measure(agent.session, switchTo)
+    const mode = this.runtimePolicy(agent.session)
     const available = await this.pressureThreshold(target, switchTo ?? agent.session.requestHeader(), signal, Boolean(switchTo))
-    const threshold = available - enteringTokens
+    const threshold = switchTo ? available - enteringTokens : available
+    const pressure = measurement => measurement.totalTokens >= threshold
+    const overSoft = measurement => softPressure(agent.session, measurement, enteringDialogueTokens, mode?.surfaceBudget)
     if (switchTo && threshold <= 0) throw new Error('incoming input exceeds the destination context budget')
-    if (measure().totalTokens < threshold) return null
+    let measurement = measure()
+    if (!pressure(measurement) && !overSoft(measurement)) return null
 
     assertNoActiveCompaction(agent.session, 'layered pressure compaction')
     const pruner = this.ctx.get('toolResultPruner')
     if (typeof pruner?.pruneSession === 'function') pruner.pruneSession(agent.session)
-    if (measure().totalTokens < threshold) return null
+    measurement = measure()
+    if (!pressure(measurement) && !overSoft(measurement)) return null
+
+    // A soft budget never makes a valid route switch fail, or eats the current
+    // raw turn just because the newest attachment/tool result is large.
+    if (!pressure(measurement)) {
+      const range = this.selectRange(agent.session, measurement, mode.retainTurns ?? this.policy.retainTurns)
+      if (!range || selectedTokenCount(agent.session, measurement, range) < 1024) return null
+      try {
+        const result = await this.compactRange(range.start, range.end, agent, signal)
+        if (switchTo && pressure(measure())) throw new Error('destination context budget exceeded after compaction')
+        return result
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (switchTo && pressure(measure())) throw error
+        this.ctx.logger.warn(`context-layers soft budget could not be reached: ${String(error)}`)
+        return null
+      }
+    }
 
     let result = null
     let failed
@@ -462,10 +533,10 @@ export default class ContextLayersCompaction extends CompactionEngine {
       const measurement = measure()
       let range
       if (!attempt) {
-        range = this.selectRange(agent.session, measurement, this.policy.retainTurns)
+        range = this.selectRange(agent.session, measurement, mode?.retainTurns ?? this.policy.retainTurns)
         if (!range) continue
       } else {
-        let retain = Math.max(1, Math.floor(Math.min(this.fallbackBudget(measurement), switchTo ? threshold / 4 : Infinity) / attempt))
+        let retain = Math.max(1, Math.floor(Math.min(this.fallbackBudget(measurement, mode), switchTo ? threshold / 4 : Infinity) / attempt))
         if (failed?.error instanceof SummaryBudgetError) {
           // A normal tail fallback often makes the input larger. Keep the
           // existing tail plus half of the failed prefix instead.
@@ -528,10 +599,10 @@ export default class ContextLayersCompaction extends CompactionEngine {
     return selected && { start: selected.start, end: selected.end }
   }
 
-  fallbackBudget(measurement) {
+  fallbackBudget(measurement, mode) {
     return Math.max(
       1,
-      Math.min(this.policy.fallbackRetainTokens, Math.floor(measurement.totalTokens * 0.25)),
+      Math.min(this.policy.fallbackRetainTokens, mode?.fallbackCap ?? Infinity, Math.floor(measurement.totalTokens * 0.25)),
     )
   }
 
@@ -556,7 +627,9 @@ export default class ContextLayersCompaction extends CompactionEngine {
     if (fresh < policy.backgroundMinNewTokens || fresh - outputCap - 128 < policy.backgroundMinSavingsTokens) return false
     if (policy.backgroundPressureRatio === 0) return true
     const threshold = await this.pressureThreshold(target, head, signal)
+    const mode = this.runtimePolicy(session)
     return measurement.totalTokens >= threshold * policy.backgroundPressureRatio
+      || softPressure(session, measurement, 0, mode && (mode.complexity === 'deep' ? 0.5 : 0.75) * mode.surfaceBudget)
   }
 
   async compactRange(start, end, agent, signal) {
@@ -582,9 +655,10 @@ export default class ContextLayersCompaction extends CompactionEngine {
         try {
           operationSignal.throwIfAborted()
           const measurement = this.ctx.tokenMeter.measure(agent.session)
-          const primary = this.selectRange(agent.session, measurement, this.policy.retainTurns)
+          const mode = this.runtimePolicy(agent.session)
+          const primary = this.selectRange(agent.session, measurement, mode?.retainTurns ?? this.policy.retainTurns)
           const range = primary ?? (allowTokenFallback
-            ? this.selectTokenRange(agent.session, measurement, this.fallbackBudget(measurement))
+            ? this.selectTokenRange(agent.session, measurement, this.fallbackBudget(measurement, mode))
             : null)
           if (!range) return null
           if (selectedTokenCount(agent.session, measurement, range) < MIN_COMPACT_TOKENS) return null
@@ -635,9 +709,16 @@ export default class ContextLayersCompaction extends CompactionEngine {
   }
 
   async summarize(messages, agent, signal, seqs, background = false) {
-    const policy = background
+    let policy = background
       ? { ...this.policy, maxTokens: Math.min(this.policy.maxTokens, this.policy.backgroundSummaryMaxTokens) }
       : this.policy
+    // One choice governs manual, pressure, background and switch compaction.
+    const compression = this.ctx.get(POLICY_SERVICE)?.compression?.()
+    if (compression?.useSessionModel) {
+      policy = { ...policy, useSessionModel: true }
+    } else if (compression) {
+      policy = { ...policy, summarizationProvider: compression.provider, summarizationModel: compression.model }
+    }
     return summarizeLayered(this.ctx, agent.session, agent, messages, policy, signal, seqs)
   }
 }

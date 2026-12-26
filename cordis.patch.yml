@@ -5,8 +5,10 @@
 # Regenerate after upgrading DSH.
 
 - insert:
-    - id: context-layers
+    - id: context-layers-policy
       name: dsh-context-layers
+    - id: context-layers
+      name: dsh-context-layers/engine
       disabled: true
 
 - id: preset-standard
@@ -81,7 +83,7 @@
           toolResultPruner: true
         config:
           - id: context-layers
-            name: dsh-context-layers
+            name: dsh-context-layers/engine
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
           - id: tool-result-pruner
@@ -176,7 +178,7 @@
           compaction: true
         config:
           - id: context-layers
-            name: dsh-context-layers
+            name: dsh-context-layers/engine
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
 
@@ -252,7 +254,7 @@
           toolResultPruner: true
         config:
           - id: context-layers
-            name: dsh-context-layers
+            name: dsh-context-layers/engine
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
           - id: tool-result-pruner
@@ -341,7 +343,7 @@
           compaction: true
         config:
           - id: context-layers
-            name: dsh-context-layers
+            name: dsh-context-layers/engine
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
       - id: persistent-shell
@@ -458,7 +460,7 @@
           toolResultPruner: true
         config:
           - id: context-layers
-            name: dsh-context-layers
+            name: dsh-context-layers/engine
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
           - id: tool-result-pruner

@@ -3,6 +3,7 @@ import test from 'node:test'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import ContextLayersCompaction from '../src/engine.js'
+import { COMPLEXITY, POLICY_SERVICE } from '../src/policy.js'
 import { hostFixture, textResponse } from './fixture.js'
 
 const checkpoint = `<context-checkpoint version="1">
@@ -14,6 +15,38 @@ const checkpoint = `<context-checkpoint version="1">
 function user(text) {
   return createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 }
+
+test('a large system message does not trigger the soft budget but newly admitted dialogue does', async t => {
+  const summaries = []
+  const { ctx, errors } = await hostFixture(t, async function* (request) {
+    if (request.purpose === 'compaction') {
+      summaries.push(request)
+      yield* textResponse(checkpoint)
+    } else yield* textResponse('answer')
+  }, { personaPrefix: 'system context '.repeat(6500) })
+  ctx.provide(POLICY_SERVICE, {
+    markActive() {}, effective: () => ({ ...COMPLEXITY.light, complexity: 'light', memoryScope: 'session' }),
+  })
+  await ctx.plugin(ContextLayersCompaction, { background: false, maxTokens: 512 }).await()
+  const { agent } = await ctx.agents.create({
+    sessionId: SessionId('layered-soft-system'),
+    meta: { agentPreset: 'test' },
+    agentOptions: { provider: 'test', model: 'test' },
+  })
+  for (const text of ['old request ' + 'alpha '.repeat(1200), 'second request', 'third request']) {
+    agent.followup(user(text))
+    await agent.whenIdle()
+  }
+  assert.ok(ctx.tokenMeter.measure(agent.session).surfaceTokens > COMPLEXITY.light.surfaceBudget)
+  assert.equal(summaries.length, 0)
+  agent.followup(user('large current input ' + 'context '.repeat(10000)))
+  await agent.whenIdle()
+  assert.equal(summaries.length, 1)
+  assert.match(JSON.stringify(summaries[0].messages), /old request/)
+  assert.doesNotMatch(JSON.stringify(summaries[0].messages), /large current input/)
+  assert.match(JSON.stringify(agent.session.deriveMessages()), /large current input/)
+  assert.equal(errors.length, 0)
+})
 
 test('manual layered compaction keeps the latest two real user turns and commits one checkpoint', async t => {
   const summaries = []

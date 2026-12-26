@@ -8,7 +8,7 @@
  *   ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/generate-preset-overrides.mjs
  *
  * The generated bundle patch:
- *   1. inserts the context-layers row at the profile root, disabled;
+ *   1. enables the shared policy in the Host and leaves the optional root engine disabled;
  *   2. overrides the five shipped presets so their isolated compaction group
  *      uses dsh-context-layers instead of @deepseek-ai/dsh-compaction-basic.
  *
@@ -60,7 +60,7 @@ function overrideFor(id) {
     }
     const indent = match[1]
     row[index] = `${indent}- id: context-layers`
-    row[index + 1] = `${nameLine.match(/^\s*/)[0]}name: dsh-context-layers`
+    row[index + 1] = `${nameLine.match(/^\s*/)[0]}name: dsh-context-layers/engine`
     replacements += 1
   }
   if (replacements !== 1) {
@@ -81,8 +81,10 @@ const header = [
 
 const rootRow = [
   '- insert:',
-  '    - id: context-layers',
+  '    - id: context-layers-policy',
   '      name: dsh-context-layers',
+  '    - id: context-layers',
+  '      name: dsh-context-layers/engine',
   '      disabled: true',
 ].join('\n')
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { summarizeLayered } from '../src/summary.js'
+import ContextLayersCompaction from '../src/engine.js'
 
 const tokenMeter = {
   measure: () => ({ nodes: [], totalTokens: 0, surfaceTokens: 0 }),
@@ -118,6 +119,32 @@ function finishContext(reason) {
     },
   }
 }
+
+test('the engine uses the live settings route for ordinary and background summaries', async () => {
+  const ctx = finishContext({ kind: 'stop' })
+  let selection = { provider: 'custom', model: 'nested/id' }
+  ctx.get = key => key === 'contextPolicy' ? { compression: () => selection } : undefined
+  const agent = { session: finishSession() }
+  const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] })
+  const engine = { ctx, policy: { maxTokens: 512, backgroundSummaryMaxTokens: 300, summarizationProvider: 'legacy', summarizationModel: 'legacy-model' } }
+  const summarize = background => ContextLayersCompaction.prototype.summarize.call(engine, [message], agent, undefined, [], background)
+  for (const background of [false, true]) {
+    const result = await summarize(background)
+    assert.deepEqual([result.provider, result.model, result.maxTokens], ['custom', 'nested/id', background ? 300 : 512])
+  }
+  selection = { useSessionModel: true }
+  agent.session.requestHeader = () => ({ config: { provider: 'previous', model: 'previous-model' } })
+  for (const background of [false, true]) {
+    agent.model = { current: () => ({ provider: 'chat', model: background ? 'newer-choice' : 'just-selected' }) }
+    const result = await summarize(background)
+    assert.deepEqual([result.provider, result.model, result.maxTokens], ['chat', background ? 'newer-choice' : 'just-selected', background ? 300 : 512])
+  }
+  delete agent.model
+  assert.equal((await summarize(false)).model, 'previous-model')
+  selection = undefined
+  const result = await summarize(false)
+  assert.deepEqual([result.provider, result.model], ['legacy', 'legacy-model'])
+})
 
 test('summary budget uses the selected route, tool overhead and selected nodes only', async () => {
   const ctx = finishContext({ kind: 'stop' })

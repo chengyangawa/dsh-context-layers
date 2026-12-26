@@ -18,6 +18,11 @@ function targetFor(session, agent, config) {
   const agentTarget = agent?.options?.provider && agent?.options?.model
     ? { provider: agent.options.provider, model: agent.options.model }
     : undefined
+  if (config.useSessionModel) {
+    // The Agent owns pending selections, even before a new request is recorded.
+    const current = agent?.model?.current?.()
+    return current?.provider && current.model ? { provider: current.provider, model: current.model } : routedTarget ?? agentTarget
+  }
   return configured ?? (typeof session.eventAt === 'function' && Number.isInteger(session.seq)
     ? historyFor(session).answeredRoute : undefined) ?? routedTarget ?? agentTarget
 }

@@ -7,7 +7,7 @@ import { hostFixture, textResponse } from './fixture.js'
 
 const taskCard = new URL('../../dsh-task-card/index.js', import.meta.url)
 
-test('linked plugins keep a corrected task authoritative after idle and manual compaction', {
+test('linked plugins do not repeat corrected user input after idle and manual compaction', {
   skip: !existsSync(taskCard) && 'requires the sibling dsh-task-card checkout',
 }, async t => {
   const requests = []
@@ -44,8 +44,8 @@ test('linked plugins keep a corrected task authoritative after idle and manual c
   await send('只分析风险，不要发布。')
   const { messages } = requests.at(-1)
   const lastCard = messages.filter(message => message.source?.kind === 'task-card').at(-1)
-  assert.match(lastCard.content[0].text, /只分析风险，不要发布。/)
-  assert.doesNotMatch(lastCard.content[0].text, /准备发布版本/)
+  assert.equal(lastCard, undefined)
+  assert.equal(messages.filter(message => message.source?.kind === 'task-card').length, 0)
   assert.ok(messages.some(message => message.source?.kind === 'context-layers-workspace' && /不推送/.test(message.content[0].text)))
   assert.equal(errors.length, 0)
 })

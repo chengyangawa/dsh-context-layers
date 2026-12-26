@@ -17,12 +17,12 @@ test('the bundle patch replaces compaction inside every shipped preset', () => {
     assert.match(section, /^\s*id: .+$/m)
     assert.match(section, /^\s*- id: compaction$/m)
     assert.match(section, /^\s*- id: context-layers$/m)
-    assert.match(section, /^\s*name: dsh-context-layers$/m)
+    assert.match(section, /^\s*name: dsh-context-layers\/engine$/m)
     assert.doesNotMatch(section, /compaction-basic/)
   }
 })
 
-test('the plugin root row stays disabled and no stock compaction row remains', () => {
-  assert.match(patch, /- insert:\n\s+- id: context-layers\n\s+name: dsh-context-layers\n\s+disabled: true/)
+test('the Host runs shared policy but never mounts a second root engine by default', () => {
+  assert.match(patch, /- insert:\n\s+- id: context-layers-policy\n\s+name: dsh-context-layers\n\s+- id: context-layers\n\s+name: dsh-context-layers\/engine\n\s+disabled: true/)
   assert.doesNotMatch(patch, /@deepseek-ai\/dsh-compaction-basic/)
 })

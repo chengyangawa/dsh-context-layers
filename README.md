@@ -55,6 +55,24 @@
 
 记录带原用户消息 ID（旧日志可用事件序号），从会话日志重建，不靠模型反复摘要。不自动提取普通对话里的约束；引用、围栏代码示例、工具输出和摘要不登记。它是模型可见的会话背景，并非授权策略。撤销会更新当前列表，不会删除原始日志或其他历史消息。切换会话工作区时清空该列表及文件/验证快照，不跨独立会话共享。
 
+## 上下文策略（P2.0）
+
+在左侧栏打开「设置 → 分层上下文」，可以选择**全局默认**的上下文模式、恢复范围和压缩模型。选择后立即保存，不需要打开会话。手动 `/compact` 和自动压缩共用这里选定的模型，不改变聊天模型；选择「使用默认压缩路由」后，恢复引擎原有的路由（优先使用引擎配置指定的摘要模型，否则使用既有会话路由）。
+
+选择「当前会话模型」时，每次压缩都跟随被压缩会话最新选定的聊天模型，刚切换模型也不必等它先回复。也可直接从目录指定固定的压缩模型。
+
+输入框旁的模型菜单保留「上下文策略」快捷入口，用于设置当前会话和已注册工作区。第一排选择上下文模式，第二排选择恢复范围，点选即保存。如需恢复当前会话的继承关系，可用 `/context-policy inherit`。优先级为 **会话覆盖 > 注册工作区默认 > 全局默认**；未更改时，全局默认是标准＋当前会话。设置保存在 DSH 本地，重启保留。工作区归属以会话初始目录对应的注册工作区为准，不随临时工具目录改变。
+
+| 档位 | 对话软预算 | 轮次保留目标 | 后台整理 | 配套任务卡 |
+|---|---:|---:|---|---|
+| 轻量 | 16K | 1 | 关闭 | 有直接文本时不重复发卡，必要时补短卡 |
+| 标准 | 64K | 2（可配置） | 达到门槛才运行 | 标准 |
+| 深度 | 128K | 4 | 达到门槛才运行 | 默认允许更长的卡片 |
+
+软预算是整理旧内容的阈值，计算对话正文、工具结果等内容，不计系统消息、工具定义或本次回复预留；如果没有足够的旧历史可压缩，允许超过软预算。模型窗口预检、溢出恢复和手动 `/compact` 仍独立工作。选择「临时」会停止自动添加工作现场和显式决定的恢复卡；不清除已在上下文里的内容，也不是无痕会话。需要与主任务隔离时，请新建会话。预留的「工作区」恢复范围不在菜单显示，旧配置仍可读取，行为同「当前会话」。工作区默认策略只共享偏好，不跨会话共享聊天或记忆。
+
+也可以用 `/context-policy status`、`/context-policy set light temporary`、`/context-policy inherit`、`/context-policy default standard session` 和 `/context-policy default-reset`。手动命令在聊天中显示策略摘要；面板操作只在面板内反馈。两者都不启动模型轮次。DSH 仍在会话日志中记录命令参数和结果，面板请求带 `--panel` 标记。
+
 ## 配置
 
 ```yaml
@@ -66,7 +84,7 @@
     toolResultPruner: true
   config:
     - id: context-layers
-      name: dsh-context-layers
+      name: dsh-context-layers/engine
       config:
         auto: true
         thresholdRatio: 0.8
@@ -124,7 +142,7 @@
 | `restoreWorkspace` | `true` | 压缩后恢复工作引用，不额外调用模型 |
 | `rememberDecisions` | `true` | 从人类显式的 `@context` 指令维护会话记录 |
 
-`summarizationProvider` 和 `summarizationModel` 必须同时设置。未设置时依次使用最后成功回答的模型、最新请求路由和 Agent 配置的模型。
+设置页选定的压缩模型优先于引擎的 `summarizationProvider` 和 `summarizationModel`。两个引擎字段必须成对设置；两处都未指定模型时，依次使用最后成功回答的模型、最新请求路由和 Agent 配置的模型。
 
 压力阈值是 `min(contextWindow * thresholdRatio, contextWindow - reserved - headroomTokens)`。默认 `headroomTokens` 为 65536；窗口扣除回复预算后不足以容纳这个默认余量时，余量改为剩余空间的 10%。1M 窗口且预留 8K 时，阈值是 838,860；128K 窗口、预留 8K 时是 57,344。
 
@@ -148,15 +166,15 @@
 
 ### 自动生效方式
 
-DSH Desktop 和 Web 把压缩放在每个 Agent 预设隔离的 `compaction` 分组里。此包覆盖上述五个内置预设，把各自的 `@deepseek-ai/dsh-compaction-basic` 换为 `dsh-context-layers`，保留新版其他工具与服务。不新增预设。
+DSH Desktop 和 Web 把压缩放在每个 Agent 预设隔离的 `compaction` 分组里。此包覆盖上述五个内置预设，把各自的 `@deepseek-ai/dsh-compaction-basic` 换为 `dsh-context-layers/engine`，保留新版其他工具与服务。不新增预设。
 
-根级的 `context-layers` 行仍然以 `disabled` 插入。它只适用于没有预设的 profile：在这种情况下启用 `context-layers`，同时禁用根级的 `@deepseek-ai/dsh-compaction-basic`，绝不能同时运行两个引擎。
+根级 `context-layers-policy` 行负责偏好存储、用户命令和 GUI。根级的可选引擎 `context-layers` 行仍以 `disabled` 插入；仅在不使用预设且已禁用根级内置压缩时启用它。
 
 ### 生效范围和限制
 
 - 只对使用这些内置预设的新 Agent 生效；验证时请打开新会话。如果插件管理器提示待重载，先按提示完成重载。
-- 用户创建或覆盖的自定义预设不会被自动发现或修改。要启用，需要在它们的 `compaction` 分组中用 `dsh-context-layers` 替换 `compaction-basic`。
-- profile 自己的 `cordis.patch.yml` 中的预设覆盖（例如 Web 预设编辑器保存的）会在插件包之后应用，优先级更高。如果你保留这样的覆盖，请把 `dsh-context-layers` 合并进去。
+- 用户创建或覆盖的自定义预设不会被自动修改。要启用，需要在 `compaction` 分组中使用 `dsh-context-layers/engine`。如果自定义预设仍指向旧的包根 `dsh-context-layers`，也请改为 `/engine`。
+- profile 自己的 `cordis.patch.yml` 中的预设覆盖（例如 Web 预设编辑器保存的）会在插件包之后应用，优先级更高。
 - 预设覆盖会替换完整的 `config.plugins` 列表，随 DSH 版本变化需重新生成和验证。当前从 `0.3.0-rc.5` 生成。
 - 卸载插件包后，下次加载会恢复内置预设。
 

@@ -8,12 +8,15 @@
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
+    "./engine": "./src/engine.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
     "src",
     "scripts",
     "cordis.patch.yml",
@@ -27,6 +30,15 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    },
     "compatibility": {
       "dshReleases": {
         "0.3.0-rc.5": "compatible"
@@ -39,7 +51,7 @@
   },
   "scripts": {
     "test": "node --test \"tests/**/*.test.js\"",
-    "check": "node --check index.js && node --check src/checkpoint.js && node --check src/continuity.js && node --check src/engine.js && node --check src/history.js && node --check src/region.js && node --check src/selection.js && node --check src/summary.js"
+    "check": "node --check index.js && node --check client.js && node --check src/policy.js && node --check src/policy-host.js && node --check src/checkpoint.js && node --check src/continuity.js && node --check src/engine.js && node --check src/history.js && node --check src/region.js && node --check src/selection.js && node --check src/summary.js"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.1",
