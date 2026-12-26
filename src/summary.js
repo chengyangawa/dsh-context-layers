@@ -29,13 +29,16 @@ function targetFor(session, agent, config) {
 
 export class SummaryBudgetError extends Error {}
 export class SummarySizeError extends Error {}
+export class SummaryOutputLimitError extends SummaryBudgetError {}
+export class SummaryRouteError extends Error {}
+export class SummaryFormatError extends Error {}
 
 function finishError(finish) {
   if (finish.kind === 'error' || finish.kind === 'aborted') {
     return LlmError.fromFailure(finish.failure)
   }
   if (finish.kind === 'max-tokens') {
-    return new SummaryBudgetError('layered compaction: summary request hit the max-tokens cap (incomplete checkpoint)')
+    return new SummaryOutputLimitError('layered compaction: summary request hit the max-tokens cap (incomplete checkpoint)')
   }
   // Like stock compaction, keep the tools in the request for prefix-cache
   // alignment. A model that still emits a tool call is acceptable only if it
@@ -58,7 +61,7 @@ function summaryText(blocks) {
 export async function summarizeLayered(ctx, session, agent, messages, config, signal, sourceSeqs = []) {
   signal?.throwIfAborted()
   const target = targetFor(session, agent, config)
-  if (!target) throw new Error('layered compaction: no provider/model available for summarization')
+  if (!target) throw new SummaryRouteError('layered compaction: no provider/model available for summarization')
 
   const headSeq = session.surface.nodes[0]
   const headEvent = headSeq === undefined ? undefined : session.eventAt(headSeq)
@@ -148,8 +151,11 @@ export async function summarizeLayered(ctx, session, agent, messages, config, si
 
   const rawOutput = assembler.blocks()
   const text = summaryText(rawOutput)
-  if (!text) throw new Error('layered compaction: summarizer returned no text')
-  const parsed = parseLayeredCheckpoint(text)
+  if (!text) throw new SummaryFormatError('layered compaction: summarizer returned no text')
+  let parsed
+  try { parsed = parseLayeredCheckpoint(text) } catch (error) {
+    throw new SummaryFormatError(error.message, { cause: error })
+  }
   return {
     summary: [{ type: 'text', text: parsed.raw }],
     rawOutput,

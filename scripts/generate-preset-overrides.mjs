@@ -66,6 +66,12 @@ function overrideFor(id) {
   if (replacements !== 1) {
     throw new Error(`${sourcePath}: expected one compaction-basic row, found ${replacements}`)
   }
+  const commandRows = row.flatMap((line, index) => /^\s*- id: command-compact$/.test(line) ? [index + 1] : [])
+  if (commandRows.length !== 1 || !/^\s*name: '@deepseek-ai\/dsh-command-compact'$/.test(row[commandRows[0]] ?? '')) {
+    throw new Error(`${sourcePath}: unexpected command-compact row shape`)
+  }
+  const command = commandRows[0]
+  row[command] = `${row[command].match(/^\s*/)[0]}name: dsh-context-layers/command-compact`
 
   while (row.at(-1)?.trim() === '') row.pop()
   return row.join('\n')

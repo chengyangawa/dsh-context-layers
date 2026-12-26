@@ -18,6 +18,7 @@ test('the bundle patch replaces compaction inside every shipped preset', () => {
     assert.match(section, /^\s*- id: compaction$/m)
     assert.match(section, /^\s*- id: context-layers$/m)
     assert.match(section, /^\s*name: dsh-context-layers\/engine$/m)
+    assert.match(section, /^\s*- id: command-compact\n\s+name: dsh-context-layers\/command-compact$/m)
     assert.doesNotMatch(section, /compaction-basic/)
   }
 })

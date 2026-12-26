@@ -10,6 +10,7 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./engine": "./src/engine.js",
+    "./command-compact": "./src/command-compact.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
@@ -51,7 +52,7 @@
   },
   "scripts": {
     "test": "node --test \"tests/**/*.test.js\"",
-    "check": "node --check index.js && node --check client.js && node --check src/policy.js && node --check src/policy-host.js && node --check src/checkpoint.js && node --check src/continuity.js && node --check src/engine.js && node --check src/history.js && node --check src/region.js && node --check src/selection.js && node --check src/summary.js"
+    "check": "node --check index.js && node --check client.js && node --check src/command-compact.js && node --check src/policy.js && node --check src/policy-host.js && node --check src/checkpoint.js && node --check src/continuity.js && node --check src/engine.js && node --check src/history.js && node --check src/region.js && node --check src/selection.js && node --check src/summary.js"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.1",
